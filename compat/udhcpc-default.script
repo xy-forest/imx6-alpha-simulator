@@ -1,0 +1,18 @@
+#!/bin/sh
+case "$1" in
+    deconfig|nak)
+        /sbin/ip -4 address flush dev "$interface" scope global
+        ;;
+    bound|renew)
+        /bin/busybox ifconfig "$interface" "$ip" netmask "${subnet:-255.255.255.0}" up || exit 1
+        set -- ${router:-}
+        if [ "$#" -gt 0 ]; then
+            /sbin/ip route replace default via "$1" dev "$interface" || exit 1
+        fi
+        if [ -n "${dns:-}" ]; then
+            for server in $dns; do
+                printf 'nameserver %s\n' "$server"
+            done > /etc/resolv.conf
+        fi
+        ;;
+esac

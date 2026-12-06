@@ -1,0 +1,316 @@
+--- a/hw/arm/mcimx6ul-evk.c
++++ b/hw/arm/mcimx6ul-evk.c
+@@ -39,6 +39,9 @@
+     bool emmc;
+     unsigned boot_slot;
+     BlockBackend *boot_media;
++    DeviceState *boot_emmc;
++    uint32_t emmc_boot_area_size;
++    uint8_t emmc_boot_area;
+     CanBusState *canbus[FSL_IMX6UL_NUM_CANS];
+ };
+ 
+@@ -402,9 +405,10 @@
+     return true;
+ }
+ 
+-static bool alpha_boot_sd(MachineState *machine, BlockBackend *blk,
+-                          Error **errp)
++static bool alpha_boot_from_media(AlphaMachineState *alpha, Error **errp)
+ {
++    MachineState *machine = MACHINE(alpha);
++    BlockBackend *blk = alpha->boot_media;
+     uint8_t ivt[IMX6_IVT_BYTES];
+     uint8_t data[12];
+     uint8_t dcd_header[IMX6_DCD_HEADER_BYTES];
+@@ -412,11 +416,28 @@
+     g_autofree uint8_t *image = NULL;
+     uint32_t entry, self, boot_data, dcd, start, size;
+     uint64_t end, offset;
++    uint64_t area_start = 0;
++    int64_t area_size = blk ? blk_getlength(blk) : 0;
+ 
+-    if (!blk || blk_pread(blk, IMX6_SD_IVT_OFFSET, sizeof(ivt), ivt, 0) < 0 ||
++    if (alpha->boot_emmc && alpha->emmc_boot_area_size) {
++        uint8_t config = object_property_get_uint(OBJECT(alpha->boot_emmc),
++                                                  "boot-config", &error_abort);
++        unsigned area = extract32(config, 3, 3);
++
++        if (area == 1 || area == 2) {
++            area_size = alpha->emmc_boot_area_size;
++            area_start = area_size * (area - 1);
++        } else {
++            area_start = 2 * alpha->emmc_boot_area_size;
++            area_size -= area_start;
++        }
++    }
++
++    if (area_size < (int64_t) (IMX6_SD_IVT_OFFSET + sizeof(ivt)) ||
++        blk_pread(blk, area_start + IMX6_SD_IVT_OFFSET, sizeof(ivt), ivt, 0) < 0 ||
+         ivt[0] != 0xd1 || lduw_be_p(ivt + 1) != sizeof(ivt) ||
+         (ivt[3] != 0x40 && ivt[3] != 0x41)) {
+-        error_setg(errp, "SD card has no i.MX6 IVT at offset 0x400");
++        error_setg(errp, "Boot media has no i.MX6 IVT at offset 0x400");
+         return false;
+     }
+     entry = ldl_le_p(ivt + 4);
+@@ -425,7 +446,8 @@
+     self = ldl_le_p(ivt + 20);
+     if (!self || boot_data < self ||
+         boot_data - self > IMX6_IMAGE_MAX_BYTES ||
+-        blk_pread(blk, IMX6_SD_IVT_OFFSET + boot_data - self,
++        IMX6_SD_IVT_OFFSET + boot_data - self + sizeof(data) > area_size ||
++        blk_pread(blk, area_start + IMX6_SD_IVT_OFFSET + boot_data - self,
+                   sizeof(data), data, 0) < 0) {
+         error_setg(errp, "Invalid i.MX6 IVT boot data pointer");
+         return false;
+@@ -450,8 +472,9 @@
+     }
+     offset = IMX6_SD_IVT_OFFSET - (self - start);
+     image = g_malloc(size);
+-    if (blk_pread(blk, offset, size, image, 0) < 0) {
+-        error_setg(errp, "Cannot read i.MX6 boot image from SD");
++    if (offset + size > area_size ||
++        blk_pread(blk, area_start + offset, size, image, 0) < 0) {
++        error_setg(errp, "Cannot read i.MX6 boot image from selected area");
+         return false;
+     }
+ 
+@@ -498,7 +521,7 @@
+     AlphaMachineState *alpha = opaque;
+     Error *err = NULL;
+ 
+-    if (!alpha_boot_sd(MACHINE(alpha), alpha->boot_media, &err)) {
++    if (!alpha_boot_from_media(alpha, &err)) {
+         /* An invalid image must not run the firmware from the last boot. */
+         static const uint32_t stopped[] = {
+             const_le32(0xe320f003), /* wfi */
+@@ -633,27 +656,40 @@
+         DriveInfo *di;
+         BlockBackend *blk;
+ 
++        bool emmc = alpha && alpha->emmc && i == 1;
++        bool from_media = alpha && alpha->sd_boot && i == alpha->boot_slot;
++
+         di = drive_get(IF_SD, 0, i);
+         blk = di ? blk_by_legacy_dinfo(di) : NULL;
+-        if (alpha && alpha->sd_boot && i == alpha->boot_slot) {
+-            if (!alpha_boot_sd(machine, blk, &error_fatal)) {
+-                return;
+-            }
++        if (from_media) {
+             alpha->boot_media = blk;
+-            qemu_register_reset_nosnapshotload(alpha_reset_sd_boot, alpha);
+         }
+         if (pads && i == 0) {
+             pads->sd_inserted = blk && blk_is_inserted(blk);
+         }
+-        if (alpha && alpha->emmc && i == 1 && !blk) {
++        if (emmc && !blk) {
+             continue;
+         }
+         bus = qdev_get_child_bus(DEVICE(&s->usdhc[i]), "sd-bus");
+-        carddev = qdev_new(alpha && alpha->emmc && i == 1 ? TYPE_EMMC : TYPE_SD_CARD);
++        carddev = qdev_new(emmc ? TYPE_EMMC : TYPE_SD_CARD);
++        if (emmc) {
++            qdev_prop_set_uint64(carddev, "boot-partition-size",
++                                 alpha->emmc_boot_area_size);
++            qdev_prop_set_uint8(carddev, "boot-config", alpha->emmc_boot_area << 3);
++            if (from_media) {
++                alpha->boot_emmc = carddev;
++            }
++        }
+         qdev_prop_set_drive_err(carddev, "drive", blk, &error_fatal);
+         qdev_realize_and_unref(carddev, bus, &error_fatal);
+     }
+ 
++    if (alpha && alpha->sd_boot) {
++        if (!alpha_boot_from_media(alpha, &error_fatal)) {
++            return;
++        }
++        qemu_register_reset_nosnapshotload(alpha_reset_sd_boot, alpha);
++    }
+     if (!qtest_enabled()) {
+         arm_load_kernel(&s->cpu, machine, &boot_info);
+     }
+@@ -671,6 +707,11 @@
+         error_report("Choose either sd-boot or -kernel");
+         exit(1);
+     }
++    if ((alpha->emmc_boot_area_size && !alpha->emmc) ||
++        (alpha->emmc_boot_area && !alpha->emmc_boot_area_size)) {
++        error_report("eMMC boot areas require emmc=on and a configured area size");
++        exit(1);
++    }
+     imx6ul_board_init(machine, alpha);
+ }
+ 
+@@ -720,6 +761,38 @@
+     ALPHA_MACHINE(obj)->boot_slot = slot - 1;
+ }
+ 
++static void alpha_set_emmc_boot_area_size(Object *obj, Visitor *v,
++                                           const char *name, void *opaque,
++                                           Error **errp)
++{
++    uint32_t size;
++
++    if (!visit_type_uint32(v, name, &size, errp)) {
++        return;
++    }
++    if (!QEMU_IS_ALIGNED(size, 128 * KiB) || size > 255 * 128 * KiB) {
++        error_setg(errp, "eMMC boot area size must be a multiple of 128 KiB, at most 32640 KiB");
++        return;
++    }
++    ALPHA_MACHINE(obj)->emmc_boot_area_size = size;
++}
++
++static void alpha_set_emmc_boot_area(Object *obj, Visitor *v,
++                                      const char *name, void *opaque,
++                                      Error **errp)
++{
++    uint8_t area;
++
++    if (!visit_type_uint8(v, name, &area, errp)) {
++        return;
++    }
++    if (area > 2) {
++        error_setg(errp, "Expected eMMC boot area 0 (user), 1 or 2");
++        return;
++    }
++    ALPHA_MACHINE(obj)->emmc_boot_area = area;
++}
++
+ static void alientek_alpha_machine_init(MachineClass *mc)
+ {
+     mcimx6ul_evk_machine_init(mc);
+@@ -734,6 +807,16 @@
+                                    alpha_get_emmc, alpha_set_emmc);
+     object_class_property_set_description(OBJECT_CLASS(mc), "emmc",
+                                           "Use an eMMC device on uSDHC2");
++    object_class_property_add(OBJECT_CLASS(mc), "emmc-boot-area-size", "uint32",
++                              &uint32_type_info, NULL, alpha_set_emmc_boot_area_size,
++                              NULL, NULL);
++    object_class_property_set_description(OBJECT_CLASS(mc), "emmc-boot-area-size",
++                                          "Size in bytes of each eMMC boot area");
++    object_class_property_add(OBJECT_CLASS(mc), "emmc-boot-area", "uint8",
++                              &uint8_type_info, NULL, alpha_set_emmc_boot_area,
++                              NULL, NULL);
++    object_class_property_set_description(OBJECT_CLASS(mc), "emmc-boot-area",
++                                          "Initial eMMC boot area (0=user, 1 or 2)");
+     object_class_property_add(OBJECT_CLASS(mc), "boot-port", "uint8",
+                               &uint8_type_info, NULL, alpha_set_boot_slot, NULL, NULL);
+     object_class_property_set_description(OBJECT_CLASS(mc), "boot-port",
+--- a/hw/sd/sd.c
++++ b/hw/sd/sd.c
+@@ -890,7 +890,18 @@
+         return sd->boot_part_size * 2;
+     default:
+          g_assert_not_reached();
++    }
++}
++
++static uint64_t sd_part_size(SDState *sd)
++{
++    unsigned part = sd->ext_csd[EXT_CSD_PART_CONFIG] & EXT_CSD_PART_CONFIG_ACC_MASK;
++
++    if (sd_is_emmc(sd) && (part == EXT_CSD_PART_CONFIG_ACC_BOOT1 ||
++                           part == EXT_CSD_PART_CONFIG_ACC_BOOT2)) {
++        return sd->boot_part_size;
+     }
++    return sd->size;
+ }
+ 
+ static uint64_t sd_req_get_address(SDState *sd, SDRequest req)
+@@ -1047,6 +1058,21 @@
+     SDState *sd = opaque;
+ 
+     return sd_is_emmc(sd);
++}
++
++static void emmc_save_boot_selection(SDState *sd, uint8_t config)
++{
++    uint8_t mask = EXT_CSD_PART_CONFIG_EN_MASK | EXT_CSD_PART_CONFIG_ACK;
++
++    sd->boot_config = (sd->boot_config & ~mask) | (config & mask);
++}
++
++static int emmc_extcsd_post_load(void *opaque, int version_id)
++{
++    SDState *sd = opaque;
++
++    emmc_save_boot_selection(sd, sd->ext_csd[EXT_CSD_PART_CONFIG]);
++    return 0;
+ }
+ 
+ static const VMStateDescription emmc_extcsd_vmstate = {
+@@ -1054,6 +1080,7 @@
+     .version_id = 1,
+     .minimum_version_id = 1,
+     .needed = vmstate_needed_for_emmc,
++    .post_load = emmc_extcsd_post_load,
+     .fields = (const VMStateField[]) {
+         VMSTATE_UINT8_ARRAY(ext_csd_rw, SDState, 192),
+         VMSTATE_END_OF_LIST()
+@@ -1341,7 +1368,7 @@
+         sdsc = false;
+     }
+ 
+-    if (erase_start > sd->size || erase_end > sd->size) {
++    if (erase_start >= sd_part_size(sd) || erase_end >= sd_part_size(sd)) {
+         sd->card_status |= OUT_OF_RANGE;
+         sd->erase_start = INVALID_ADDRESS;
+         sd->erase_end = INVALID_ADDRESS;
+@@ -1431,15 +1458,22 @@
+ 
+     if (index == EXT_CSD_PART_CONFIG) {
+         uint8_t part = b & EXT_CSD_PART_CONFIG_ACC_MASK;
++        uint8_t boot = b & EXT_CSD_PART_CONFIG_EN_MASK;
++        bool boot_area = boot == EXT_CSD_PART_CONFIG_EN_BOOT0 ||
++                         boot == EXT_CSD_PART_CONFIG_EN_BOOT1;
+ 
+-        if (((part == EXT_CSD_PART_CONFIG_ACC_BOOT1 ||
+-              part == EXT_CSD_PART_CONFIG_ACC_BOOT2) && !sd->boot_part_size) ||
++        if (part > EXT_CSD_PART_CONFIG_ACC_RPMB ||
++            ((part == EXT_CSD_PART_CONFIG_ACC_BOOT1 ||
++              part == EXT_CSD_PART_CONFIG_ACC_BOOT2 || boot_area) &&
++             !sd->boot_part_size) ||
++            (boot && !boot_area && boot != EXT_CSD_PART_CONFIG_EN_USER) ||
+             (part == EXT_CSD_PART_CONFIG_ACC_RPMB && !sd->rpmb_part_size)) {
+             qemu_log_mask(LOG_GUEST_ERROR,
+                           "MMC switching to illegal partition\n");
+             sd->card_status |= R_CSR_SWITCH_ERROR_MASK;
+             return;
+         }
++        emmc_save_boot_selection(sd, b);
+     }
+ 
+     trace_sdcard_ext_csd_update(index, sd->ext_csd[index], b);
+@@ -1556,10 +1590,12 @@
+ static bool address_in_range(SDState *sd, const char *desc,
+                              uint64_t addr, uint32_t length)
+ {
+-    if (addr + length > sd->size) {
++    uint64_t size = sd_part_size(sd);
++
++    if (addr + length > size) {
+         qemu_log_mask(LOG_GUEST_ERROR,
+-                      "%s offset %"PRIu64" > card %"PRIu64" [%%%u]\n",
+-                      desc, addr, sd->size, length);
++                      "%s offset %"PRIu64" > partition %"PRIu64" [%%%u]\n",
++                      desc, addr, size, length);
+         sd->card_status |= ADDRESS_ERROR;
+         return false;
+     }
+--- a/hw/sd/sdmmc-internal.h
++++ b/hw/sd/sdmmc-internal.h
+@@ -122,7 +122,9 @@
+ 
+ #define EXT_CSD_PART_CONFIG_EN_MASK             (0x7 << 3)
+ #define EXT_CSD_PART_CONFIG_EN_BOOT0            (0x1 << 3)
++#define EXT_CSD_PART_CONFIG_EN_BOOT1            (0x2 << 3)
+ #define EXT_CSD_PART_CONFIG_EN_USER             (0x7 << 3)
++#define EXT_CSD_PART_CONFIG_ACK                 (0x1 << 6)
+ 
+ #define RPMB_REQ_PROGRAM_AUTH_KEY       (1)
+ #define RPMB_REQ_READ_WRITE_COUNTER     (2)

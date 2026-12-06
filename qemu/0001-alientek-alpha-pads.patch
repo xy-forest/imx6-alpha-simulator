@@ -1,0 +1,257 @@
+--- a/hw/arm/mcimx6ul-evk.c
++++ b/hw/arm/mcimx6ul-evk.c
+@@ -15,11 +15,207 @@
+ #include "hw/arm/fsl-imx6ul.h"
+ #include "hw/arm/boot.h"
+ #include "hw/core/boards.h"
++#include "hw/core/irq.h"
+ #include "hw/core/qdev-properties.h"
+ #include "qemu/error-report.h"
++#include "qemu/log.h"
++#include "qemu/module.h"
+ #include "system/qtest.h"
+ 
+-static void mcimx6ul_evk_init(MachineState *machine)
++#define TYPE_ALPHA_PADS "alientek-alpha-pads"
++OBJECT_DECLARE_SIMPLE_TYPE(AlphaPads, ALPHA_PADS)
++
++enum {
++    ALPHA_LED_MUX = 0x068,
++    ALPHA_KEY_MUX = 0x08c,
++    ALPHA_LED_PAD = 0x2f4,
++    ALPHA_KEY_PAD = 0x318,
++    ALPHA_SNVS_MUX = 0x00c,
++    ALPHA_SNVS_PAD = 0x050,
++    ALPHA_SNVS_BASE = 0x02290000,
++    ALPHA_GPIO_MODE = 5,
++    ALPHA_MUX_MASK = 0x1f,
++    ALPHA_LED_PIN = 3,
++    ALPHA_KEY_PIN = 18,
++    ALPHA_BEEP_PIN = 1,
++};
++
++struct AlphaPads {
++    DeviceState parent_obj;
++    FslIMX6ULState *soc;
++    MemoryRegion iomuxc;
++    MemoryRegion snvs;
++    uint32_t led_mux;
++    uint32_t key_mux;
++    uint32_t beep_mux;
++    uint32_t led_pad;
++    uint32_t key_pad;
++    uint32_t beep_pad;
++    bool key_pressed;
++};
++
++static bool alpha_gpio_mode(uint32_t mux)
++{
++    return (mux & 0xf) == ALPHA_GPIO_MODE;
++}
++
++static void alpha_update_key(AlphaPads *s)
++{
++    int level = alpha_gpio_mode(s->key_mux) && !s->key_pressed;
++    qemu_set_irq(qdev_get_gpio_in(DEVICE(&s->soc->gpio[0]), ALPHA_KEY_PIN), level);
++}
++
++static void alpha_key_input(void *opaque, int pin, int level)
++{
++    AlphaPads *s = opaque;
++    s->key_pressed = !!level;
++    alpha_update_key(s);
++}
++
++static bool alpha_led_on(Object *obj, Error **errp)
++{
++    AlphaPads *s = ALPHA_PADS(obj);
++    IMXGPIOState *gpio = &s->soc->gpio[0];
++    return alpha_gpio_mode(s->led_mux) && (gpio->gdir & BIT(ALPHA_LED_PIN)) &&
++           !(gpio->dr & BIT(ALPHA_LED_PIN));
++}
++
++static bool alpha_beep_on(Object *obj, Error **errp)
++{
++    AlphaPads *s = ALPHA_PADS(obj);
++    IMXGPIOState *gpio = &s->soc->gpio[4];
++    return alpha_gpio_mode(s->beep_mux) && (gpio->gdir & BIT(ALPHA_BEEP_PIN)) &&
++           (gpio->dr & BIT(ALPHA_BEEP_PIN));
++}
++
++static uint32_t *alpha_mux_reg(AlphaPads *s, hwaddr offset, bool snvs)
++{
++    if (snvs) {
++        switch (offset) {
++        case ALPHA_SNVS_MUX: return &s->beep_mux;
++        case ALPHA_SNVS_PAD: return &s->beep_pad;
++        }
++        return NULL;
++    }
++    switch (offset) {
++    case ALPHA_LED_MUX: return &s->led_mux;
++    case ALPHA_KEY_MUX: return &s->key_mux;
++    case ALPHA_LED_PAD: return &s->led_pad;
++    case ALPHA_KEY_PAD: return &s->key_pad;
++    }
++    return NULL;
++}
++
++static uint64_t alpha_mux_read(AlphaPads *s, hwaddr offset, bool snvs)
++{
++    uint32_t *reg = alpha_mux_reg(s, offset, snvs);
++    return reg ? *reg : 0;
++}
++
++static void alpha_mux_write(AlphaPads *s, hwaddr offset, uint64_t value,
++                            bool snvs)
++{
++    uint32_t *reg = alpha_mux_reg(s, offset, snvs);
++    if (!reg) {
++        qemu_log_mask(LOG_UNIMP, "ALPHA IOMUX%s register 0x%" HWADDR_PRIx "\n",
++                      snvs ? " SNVS" : "", offset);
++        return;
++    }
++    if (reg == &s->led_mux || reg == &s->key_mux || reg == &s->beep_mux) {
++        value &= ALPHA_MUX_MASK;
++    }
++    if (*reg == value) {
++        return;
++    }
++    *reg = value;
++    if (reg == &s->key_mux) {
++        alpha_update_key(s);
++    }
++}
++
++static uint64_t alpha_main_read(void *opaque, hwaddr offset, unsigned size)
++{
++    return alpha_mux_read(opaque, offset, false);
++}
++
++static uint64_t alpha_snvs_read(void *opaque, hwaddr offset, unsigned size)
++{
++    return alpha_mux_read(opaque, offset, true);
++}
++
++static void alpha_main_write(void *opaque, hwaddr offset, uint64_t value,
++                             unsigned size)
++{
++    alpha_mux_write(opaque, offset, value, false);
++}
++
++static void alpha_snvs_write(void *opaque, hwaddr offset, uint64_t value,
++                             unsigned size)
++{
++    alpha_mux_write(opaque, offset, value, true);
++}
++
++static const MemoryRegionOps alpha_main_ops = {
++    .read = alpha_main_read,
++    .write = alpha_main_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = { .min_access_size = 4, .max_access_size = 4 },
++};
++
++static const MemoryRegionOps alpha_snvs_ops = {
++    .read = alpha_snvs_read,
++    .write = alpha_snvs_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = { .min_access_size = 4, .max_access_size = 4 },
++};
++
++static void alpha_pads_reset(DeviceState *dev)
++{
++    AlphaPads *s = ALPHA_PADS(dev);
++    s->led_mux = s->key_mux = s->beep_mux = ALPHA_GPIO_MODE;
++    s->led_pad = s->key_pad = s->beep_pad = 0;
++    alpha_update_key(s);
++}
++
++static void alpha_pads_realize(DeviceState *dev, Error **errp)
++{
++    AlphaPads *s = ALPHA_PADS(dev);
++    memory_region_init_io(&s->iomuxc, OBJECT(s), &alpha_main_ops, s,
++                          "alpha-iomuxc", FSL_IMX6UL_IOMUXC_SIZE);
++    memory_region_add_subregion_overlap(get_system_memory(), FSL_IMX6UL_IOMUXC_ADDR,
++                                        &s->iomuxc, 1);
++    memory_region_init_io(&s->snvs, OBJECT(s), &alpha_snvs_ops, s,
++                          "alpha-iomuxc-snvs", 0x100);
++    memory_region_add_subregion_overlap(get_system_memory(), ALPHA_SNVS_BASE,
++                                        &s->snvs, 1);
++    qdev_init_gpio_in_named(dev, alpha_key_input, "key", 1);
++}
++
++static void alpha_pads_class_init(ObjectClass *class, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(class);
++    dc->realize = alpha_pads_realize;
++    dc->user_creatable = false;
++    device_class_set_legacy_reset(dc, alpha_pads_reset);
++    object_class_property_add_bool(class, "led-on", alpha_led_on, NULL);
++    object_class_property_add_bool(class, "beep-on", alpha_beep_on, NULL);
++}
++
++static const TypeInfo alpha_pads_type = {
++    .name = TYPE_ALPHA_PADS,
++    .parent = TYPE_DEVICE,
++    .instance_size = sizeof(AlphaPads),
++    .class_init = alpha_pads_class_init,
++};
++
++static void alpha_register_types(void)
++{
++    type_register_static(&alpha_pads_type);
++}
++
++type_init(alpha_register_types)
++
++static void imx6ul_board_init(MachineState *machine, bool alpha)
+ {
+     static struct arm_boot_info boot_info;
+     FslIMX6ULState *s;
+@@ -48,6 +244,14 @@
+                              &error_fatal);
+     sysbus_realize_and_unref(SYS_BUS_DEVICE(s), &error_fatal);
+ 
++    if (alpha) {
++        AlphaPads *pads = ALPHA_PADS(object_new(TYPE_ALPHA_PADS));
++        pads->soc = s;
++        object_property_add_child(OBJECT(machine), "alpha-io", OBJECT(pads));
++        qdev_realize(DEVICE(pads), NULL, &error_fatal);
++        object_unref(OBJECT(pads));
++    }
++
+     memory_region_add_subregion(get_system_memory(), FSL_IMX6UL_MMDC_ADDR,
+                                 machine->ram);
+ 
+@@ -70,6 +274,16 @@
+     }
+ }
+ 
++static void mcimx6ul_evk_init(MachineState *machine)
++{
++    imx6ul_board_init(machine, false);
++}
++
++static void alientek_alpha_init(MachineState *machine)
++{
++    imx6ul_board_init(machine, true);
++}
++
+ static void mcimx6ul_evk_machine_init(MachineClass *mc)
+ {
+     mc->desc = "Freescale i.MX6UL Evaluation Kit (Cortex-A7)";
+@@ -81,3 +295,13 @@
+ }
+ 
+ DEFINE_MACHINE("mcimx6ul-evk", mcimx6ul_evk_machine_init)
++
++static void alientek_alpha_machine_init(MachineClass *mc)
++{
++    mcimx6ul_evk_machine_init(mc);
++    mc->desc = "ALIENTEK i.MX6ULL ALPHA (Cortex-A7)";
++    mc->init = alientek_alpha_init;
++    mc->default_ram_id = "alientek-alpha.ram";
++}
++
++DEFINE_MACHINE("alientek-imx6ull-alpha", alientek_alpha_machine_init)

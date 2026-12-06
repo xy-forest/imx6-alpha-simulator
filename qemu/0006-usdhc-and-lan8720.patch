@@ -1,0 +1,161 @@
+--- a/hw/arm/mcimx6ul-evk.c
++++ b/hw/arm/mcimx6ul-evk.c
+@@ -496,6 +496,9 @@
+     }
+     if (alpha) {
+         s->ccm.digprog = 0x00650000;
++        for (unsigned port = 0; port < ARRAY_SIZE(s->eth); port++) {
++            object_property_set_bool(OBJECT(&s->eth[port]), "lan8720", true, &error_fatal);
++        }
+     }
+     sysbus_realize_and_unref(SYS_BUS_DEVICE(s), &error_fatal);
+ 
+--- a/hw/sd/sdhci.c
++++ b/hw/sd/sdhci.c
+@@ -364,6 +364,15 @@
+     request.cmd = s->cmdreg >> 8;
+     request.arg = s->argument;
+ 
++    if ((s->trnmod & SDHC_TRNS_ACMD23) &&
++        (request.cmd == 18 || request.cmd == 25)) {
++        /* i.MX6 uSDHC uses the block count in BLK_ATT for Auto CMD23. */
++        SDRequest count = { .cmd = 23, .arg = s->blkcnt };
++        trace_sdhci_send_command(count.cmd, count.arg);
++        if (sdbus_do_command(&s->sdbus, &count, response, sizeof(response)) != 4) {
++            s->acmd12errsts |= R_SDHC_ACMD12ERRSTS_TIMEOUT_ERR_MASK;
++        }
++    }
+     trace_sdhci_send_command(request.cmd, request.arg);
+     rlen = sdbus_do_command(&s->sdbus, &request, response, sizeof(response));
+ 
+@@ -1333,7 +1342,9 @@
+             mask |= 0xffff;
+         }
+ 
+-        MASKED_WRITE(s->trnmod, mask, value & SDHC_TRNMOD_MASK);
++        value &= SDHC_TRNMOD_MASK | 0xffff0000 |
++                 (object_dynamic_cast(OBJECT(s), TYPE_IMX_USDHC) ? SDHC_TRNS_ACMD23 : 0);
++        MASKED_WRITE(s->trnmod, mask, value & UINT16_MAX);
+         MASKED_WRITE(s->cmdreg, mask >> 16, value >> 16);
+ 
+         /* Writing to the upper byte of CMDREG triggers SD command generation */
+@@ -1863,7 +1874,14 @@
+ 
+     case SDHC_PRNSTS:
+         /* Add SDSTB (SD Clock Stable) bit to PRNSTS */
+-        ret = sdhci_read(opaque, offset, size) & ~ESDHC_PRNSTS_SDSTB;
++        /*
++         * Freescale PRSSTAT puts CMD at bit 23 and DAT at bits 31:24,
++         * unlike the standard SDHCI PRESENT_STATE register.
++         */
++        ret = sdhci_read(opaque, SDHC_PRNSTS, 4) & 0x000fffff;
++        ret &= ~ESDHC_PRNSTS_SDSTB;
++        ret |= sdbus_get_cmd_line(&s->sdbus) << 23;
++        ret |= (uint32_t)sdbus_get_dat_lines(&s->sdbus) << 24;
+         if (s->clkcon & SDHC_CLOCK_INT_STABLE) {
+             ret |= ESDHC_PRNSTS_SDSTB;
+         }
+@@ -2136,15 +2154,15 @@
+          * into a write to ESDHC_MIX_CTRL, so we do the opposite in
+          * order to get where we started.
+          *
+-         * Note that Auto CMD23 Enable bit is located in a wrong place
+-         * on i.MX, but since it is not used by QEMU we do not care.
+-         *
+          * We don't want to call sdhci_write(.., SDHC_TRNMOD, ...)
+          * here because it will result in a call to
+          * sdhci_send_command(s) which we don't want.
+          *
+          */
+-        s->trnmod = value & UINT16_MAX;
++        s->trnmod = value & SDHC_TRNMOD_MASK;
++        if (value & BIT(7)) {
++            s->trnmod |= SDHC_TRNS_ACMD23;
++        }
+         break;
+ 
+     case ESDHC_VENDOR_SPEC:
+--- a/hw/net/imx_fec.c
++++ b/hw/net/imx_fec.c
+@@ -1209,6 +1209,8 @@
+ 
+     qemu_init_irq(&s->mii_irq, imx_phy_update_irq, s, 0);
+     object_initialize_child(OBJECT(s), "mii", &s->mii, TYPE_LAN9118_PHY);
++    s->mii.lan8720 = s->lan8720;
++    s->mii.phy_address = s->phy_num;
+     if (!sysbus_realize_and_unref(SYS_BUS_DEVICE(&s->mii), errp)) {
+         return;
+     }
+@@ -1228,6 +1230,7 @@
+     DEFINE_PROP_UINT32("tx-ring-num", IMXFECState, tx_ring_num, 1),
+     DEFINE_PROP_UINT32("phy-num", IMXFECState, phy_num, 0),
+     DEFINE_PROP_BOOL("phy-connected", IMXFECState, phy_connected, true),
++    DEFINE_PROP_BOOL("lan8720", IMXFECState, lan8720, false),
+     DEFINE_PROP_LINK("phy-consumer", IMXFECState, phy_consumer, TYPE_IMX_FEC,
+                      IMXFECState *),
+ };
+--- a/hw/net/lan9118_phy.c
++++ b/hw/net/lan9118_phy.c
+@@ -46,10 +46,10 @@
+         val = s->status;
+         break;
+     case MII_PHYID1:
+-        val = SMSCLAN9118_PHYID1;
++        val = s->lan8720 ? 0x0007 : SMSCLAN9118_PHYID1;
+         break;
+     case MII_PHYID2:
+-        val = SMSCLAN9118_PHYID2;
++        val = s->lan8720 ? 0xc0f1 : SMSCLAN9118_PHYID2;
+         break;
+     case MII_ANAR:
+         val = s->advertise;
+@@ -70,10 +70,25 @@
+     case 30: /* Interrupt mask */
+         val = s->int_mask;
+         break;
+-    case 17:
+-    case 18:
++    case 17: /* LAN8720 special control/status indication */
++        val = s->lan8720 && !s->link_down ? BIT(1) : 0;
++        break;
++    case 18: /* LAN8720 MODE and PHYAD straps */
++        val = s->lan8720 ? 0x00e0 | s->phy_address : 0;
++        break;
++    case 31: /* LAN8720 selected speed/duplex and negotiation status */
++        val = 0;
++        if (s->lan8720 && !s->link_down) {
++            if (s->control & MII_BMCR_AUTOEN) {
++                val = BIT(12) | (6 << 2); /* Auto-negotiated 100 Mbit/full duplex */
++            } else {
++                unsigned speed = s->control & MII_BMCR_SPEED100 ? 2 : 1;
++                bool full = s->control & MII_BMCR_FD;
++                val = (speed | (full ? 4 : 0)) << 2;
++            }
++        }
++        break;
+     case 27:
+-    case 31:
+         qemu_log_mask(LOG_UNIMP, "%s: reg %d not implemented\n",
+                       __func__, reg);
+         val = 0;
+--- a/include/hw/net/imx_fec.h
++++ b/include/hw/net/imx_fec.h
+@@ -270,6 +270,7 @@
+     IRQState mii_irq;
+     uint32_t phy_num;
+     bool phy_connected;
++    bool lan8720;
+     struct IMXFECState *phy_consumer;
+ 
+     bool is_fec;
+--- a/include/hw/net/lan9118_phy.h
++++ b/include/hw/net/lan9118_phy.h
+@@ -27,6 +27,8 @@
+     uint16_t int_mask;
+     qemu_irq irq;
+     bool link_down;
++    bool lan8720;
++    uint8_t phy_address;
+ } Lan9118PhyState;
+ 
+ void lan9118_phy_update_link(Lan9118PhyState *s, bool link_down);

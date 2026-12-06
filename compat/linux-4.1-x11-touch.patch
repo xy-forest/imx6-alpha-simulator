@@ -1,0 +1,11 @@
+--- a/drivers/input/touchscreen/edt-ft5x06.c
++++ b/drivers/input/touchscreen/edt-ft5x06.c
+@@ -1035,7 +1035,7 @@
+ 		if (!pdata)
+ 		touchscreen_parse_of_params(input);
+ 
+-	error = input_mt_init_slots(input, MAX_SUPPORT_POINTS, 0);
++	error = input_mt_init_slots(input, MAX_SUPPORT_POINTS, INPUT_MT_DIRECT);
+ 	if (error) {
+ 		dev_err(&client->dev, "Unable to init MT slots.\n");
+ 		return error;

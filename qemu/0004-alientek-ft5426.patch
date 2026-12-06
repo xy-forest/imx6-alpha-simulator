@@ -1,0 +1,284 @@
+--- a/hw/arm/mcimx6ul-evk.c
++++ b/hw/arm/mcimx6ul-evk.c
+@@ -56,6 +56,7 @@
+ struct AlphaPads {
+     DeviceState parent_obj;
+     FslIMX6ULState *soc;
++    qemu_irq touch_reset;
+     MemoryRegion iomuxc;
+     MemoryRegion snvs;
+     uint32_t led_mux;
+@@ -181,6 +182,15 @@
+     .endianness = DEVICE_LITTLE_ENDIAN,
+     .valid = { .min_access_size = 4, .max_access_size = 4 },
+ };
++
++static void alpha_touch_reset_line(void *opaque, int line, int level)
++{
++    AlphaPads *s = opaque;
++    /* The panel's RESET line is held high when the GPIO is an input. */
++    IMXGPIOState *gpio = &s->soc->gpio[4];
++    bool asserted = (gpio->gdir & BIT(9)) && !(gpio->dr & BIT(9));
++    qemu_set_irq(s->touch_reset, !asserted);
++}
+ 
+ static void alpha_pads_reset(DeviceState *dev)
+ {
+@@ -406,6 +416,7 @@
+ 
+     if (alpha) {
+         I2CSlave *light = i2c_slave_new("alientek-ap3216c", 0x1e);
++        I2CSlave *touch = i2c_slave_new("alientek-ft5426", 0x38);
+         AlphaPads *pads = ALPHA_PADS(object_new(TYPE_ALPHA_PADS));
+         pads->soc = s;
+         object_property_add_child(OBJECT(machine), "alpha-io", OBJECT(pads));
+@@ -414,6 +425,13 @@
+         object_property_add_child(OBJECT(machine), "light-sensor", OBJECT(light));
+         qdev_connect_gpio_out(DEVICE(light), 0, qdev_get_gpio_in(DEVICE(&s->gpio[0]), 1));
+         i2c_slave_realize_and_unref(light, s->i2c[0].bus, &error_fatal);
++        object_property_add_child(OBJECT(machine), "touch-panel", OBJECT(touch));
++        qdev_connect_gpio_out(DEVICE(touch), 0, qdev_get_gpio_in(DEVICE(&s->gpio[0]), 9));
++        pads->touch_reset = qdev_get_gpio_in_named(DEVICE(touch), "reset", 0);
++        qemu_irq panel_reset = qemu_allocate_irq(alpha_touch_reset_line, pads, 0);
++        qdev_connect_gpio_out(DEVICE(&s->gpio[4]), 9, panel_reset);
++        qdev_connect_gpio_out_named(DEVICE(&s->gpio[4]), "direction", 9, panel_reset);
++        i2c_slave_realize_and_unref(touch, s->i2c[1].bus, &error_fatal);
+     }
+ 
+     memory_region_add_subregion(get_system_memory(), FSL_IMX6UL_MMDC_ADDR,
+--- a/hw/gpio/imx_gpio.c
++++ b/hw/gpio/imx_gpio.c
+@@ -135,6 +135,7 @@
+          * if the line is set as output, then forward the line
+          * level to its user.
+          */
++        qemu_set_irq(s->direction[i], extract32(s->gdir, i, 1));
+         if (extract32(s->gdir, i, 1) && s->output[i]) {
+             qemu_set_irq(s->output[i], extract32(s->dr, i, 1));
+         }
+@@ -315,6 +316,7 @@
+ 
+     qdev_init_gpio_in(DEVICE(s), imx_gpio_set, IMX_GPIO_PIN_COUNT);
+     qdev_init_gpio_out(DEVICE(s), s->output, IMX_GPIO_PIN_COUNT);
++    qdev_init_gpio_out_named(DEVICE(s), s->direction, "direction", IMX_GPIO_PIN_COUNT);
+ 
+     sysbus_init_irq(SYS_BUS_DEVICE(dev), &s->irq[0]);
+     sysbus_init_irq(SYS_BUS_DEVICE(dev), &s->irq[1]);
+--- a/include/hw/gpio/imx_gpio.h
++++ b/include/hw/gpio/imx_gpio.h
+@@ -59,6 +59,7 @@
+ 
+     qemu_irq irq[2];
+     qemu_irq output[IMX_GPIO_PIN_COUNT];
++    qemu_irq direction[IMX_GPIO_PIN_COUNT];
+ };
+ 
+ #endif /* IMX_GPIO_H */
+--- a/hw/i2c/meson.build
++++ b/hw/i2c/meson.build
+@@ -7,7 +7,7 @@
+ i2c_ss.add(when: 'CONFIG_BITBANG_I2C', if_true: files('bitbang_i2c.c'))
+ i2c_ss.add(when: 'CONFIG_EXYNOS4', if_true: files('exynos4210_i2c.c'))
+ i2c_ss.add(when: 'CONFIG_IMX_I2C', if_true: files('imx_i2c.c'))
+-i2c_ss.add(when: 'CONFIG_FSL_IMX6UL', if_true: files('alientek-ap3216c.c'))
++i2c_ss.add(when: 'CONFIG_FSL_IMX6UL', if_true: files('alientek-ap3216c.c', 'alientek-ft5426.c'))
+ i2c_ss.add(when: 'CONFIG_MPC_I2C', if_true: files('mpc_i2c.c'))
+ i2c_ss.add(when: 'CONFIG_ALLWINNER_I2C', if_true: files('allwinner-i2c.c'))
+ i2c_ss.add(when: 'CONFIG_NRF51_SOC', if_true: files('microbit_i2c.c'))
+--- /dev/null
++++ b/hw/i2c/alientek-ft5426.c
+@@ -0,0 +1,194 @@
++/*
++ * FocalTech FT5426 single-contact emulation for the ALPHA RGB LCD.
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "hw/core/irq.h"
++#include "hw/i2c/i2c.h"
++#include "qapi/error.h"
++#include "qapi/qapi-builtin-type-infos.h"
++#include "qapi/visitor.h"
++#include "qemu/module.h"
++#include "qemu/timer.h"
++
++#define TYPE_ALPHA_TOUCH "alientek-ft5426"
++OBJECT_DECLARE_SIMPLE_TYPE(AlphaTouch, ALPHA_TOUCH)
++
++enum {
++    FT_STATUS = 0x02,
++    FT_FIRST_CONTACT = 0x03,
++    FT_CONTACT_BYTES = 6,
++    FT_CONTACTS = 5,
++    FT_THRESHOLD = 0x80,
++    FT_GAIN = 0x92,
++    FT_OFFSET = 0x93,
++    FT_NUM_X = 0x94,
++    FT_NUM_Y = 0x95,
++    FT_CHIP_ID = 0xa3,
++    FT_FW_ID = 0xa6,
++    FT_VENDOR_ID = 0xa8,
++};
++
++struct AlphaTouch {
++    I2CSlave parent_obj;
++    QEMUTimer *pulse_end;
++    qemu_irq irq;
++    uint32_t contact;
++    bool pointer_pending;
++    bool in_reset;
++    uint8_t pointer;
++    uint8_t registers[256];
++    uint8_t latched[FT_FIRST_CONTACT + FT_CONTACT_BYTES * FT_CONTACTS];
++};
++
++static void touch_irq_release(void *opaque)
++{
++    AlphaTouch *s = opaque;
++    qemu_set_irq(s->irq, 1);
++}
++
++static void touch_reset(DeviceState *dev)
++{
++    AlphaTouch *s = ALPHA_TOUCH(dev);
++    timer_del(s->pulse_end);
++    touch_irq_release(s);
++    s->contact = 0;
++    s->pointer = 0;
++    s->pointer_pending = true;
++    memset(s->registers, 0, sizeof(s->registers));
++    for (unsigned i = 0; i < FT_CONTACTS; i++) {
++        s->registers[FT_FIRST_CONTACT + i * FT_CONTACT_BYTES] = 0xc0;
++    }
++    s->registers[FT_THRESHOLD] = 40;
++    s->registers[FT_GAIN] = 10;
++    s->registers[FT_OFFSET] = 5;
++    s->registers[FT_NUM_X] = 17;
++    s->registers[FT_NUM_Y] = 29;
++    s->registers[FT_CHIP_ID] = 0x54;
++    s->registers[FT_FW_ID] = 1;
++    s->registers[FT_VENDOR_ID] = 0x11;
++    s->in_reset = false;
++}
++
++static void touch_reset_pin(void *opaque, int line, int level)
++{
++    AlphaTouch *s = opaque;
++    if (!level) {
++        touch_reset(DEVICE(s));
++    }
++    s->in_reset = !level;
++}
++
++static int touch_event(I2CSlave *busdev, enum i2c_event event)
++{
++    AlphaTouch *s = ALPHA_TOUCH(busdev);
++    if (s->in_reset) {
++        return -1;
++    }
++    if (event == I2C_START_SEND) {
++        s->pointer_pending = true;
++    } else if (event == I2C_START_RECV) {
++        memcpy(s->latched, s->registers, sizeof(s->latched));
++    }
++    return 0;
++}
++
++static int touch_send(I2CSlave *busdev, uint8_t value)
++{
++    AlphaTouch *s = ALPHA_TOUCH(busdev);
++    if (s->pointer_pending) {
++        s->pointer = value;
++        s->pointer_pending = false;
++    } else {
++        uint8_t reg = s->pointer++;
++        if (reg == FT_THRESHOLD || reg == FT_GAIN || reg == FT_OFFSET) {
++            s->registers[reg] = value;
++        }
++    }
++    return 0;
++}
++
++static uint8_t touch_recv(I2CSlave *busdev)
++{
++    AlphaTouch *s = ALPHA_TOUCH(busdev);
++    uint8_t reg = s->pointer++;
++    return reg < sizeof(s->latched) ? s->latched[reg] : s->registers[reg];
++}
++
++static void touch_set_contact(Object *obj, Visitor *visitor, const char *name,
++                              void *opaque, Error **errp)
++{
++    AlphaTouch *s = ALPHA_TOUCH(obj);
++    uint32_t contact;
++    if (!visit_type_uint32(visitor, name, &contact, errp)) {
++        return;
++    }
++    if (contact >= BIT(25)) {
++        error_setg(errp, "Contact must contain two 12-bit coordinates and a down bit");
++        return;
++    }
++    if (s->in_reset || contact == s->contact) {
++        return;
++    }
++    bool down = contact & BIT(24);
++    bool was_down = s->contact & BIT(24);
++    s->contact = contact;
++    if (!down && !was_down) {
++        return;
++    }
++    unsigned x = contact & 0xfff;
++    unsigned y = (contact >> 12) & 0xfff;
++    unsigned event = down ? (was_down ? 2 : 0) : 1;
++    uint8_t *first = s->registers + FT_FIRST_CONTACT;
++    s->registers[FT_STATUS] = down;
++    first[0] = (event << 6) | (x >> 8);
++    first[1] = x;
++    first[2] = y >> 8;
++    first[3] = y;
++    first[4] = down ? 64 : 0;
++    first[5] = down ? 0x40 : 0;
++    qemu_set_irq(s->irq, 1);
++    qemu_set_irq(s->irq, 0);
++    timer_mod(s->pulse_end, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 1);
++}
++
++static void touch_init(Object *obj)
++{
++    AlphaTouch *s = ALPHA_TOUCH(obj);
++    s->pulse_end = timer_new_ms(QEMU_CLOCK_VIRTUAL, touch_irq_release, s);
++    qdev_init_gpio_out(DEVICE(obj), &s->irq, 1);
++    qdev_init_gpio_in_named(DEVICE(obj), touch_reset_pin, "reset", 1);
++}
++
++static void touch_finalize(Object *obj)
++{
++    timer_free(ALPHA_TOUCH(obj)->pulse_end);
++}
++
++static void touch_class_init(ObjectClass *klass, const void *data)
++{
++    I2CSlaveClass *sc = I2C_SLAVE_CLASS(klass);
++    sc->event = touch_event;
++    sc->send = touch_send;
++    sc->recv = touch_recv;
++    device_class_set_legacy_reset(DEVICE_CLASS(klass), touch_reset);
++    object_class_property_add(klass, "contact", "uint32", &uint32_type_info, NULL,
++                              touch_set_contact, NULL, NULL);
++}
++
++static const TypeInfo touch_type = {
++    .name = TYPE_ALPHA_TOUCH,
++    .parent = TYPE_I2C_SLAVE,
++    .instance_size = sizeof(AlphaTouch),
++    .instance_init = touch_init,
++    .instance_finalize = touch_finalize,
++    .class_init = touch_class_init,
++};
++
++static void touch_register(void)
++{
++    type_register_static(&touch_type);
++}
++
++type_init(touch_register)

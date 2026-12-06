@@ -1,0 +1,85 @@
+#include "imx6ull-alientek-emmc.dts"
+
+/* GPIO clocks added after the vendor tree's clock binding. */
+#ifndef IMX6UL_CLK_GPIO1
+#define IMX6UL_CLK_GPIO1 244
+#define IMX6UL_CLK_GPIO2 245
+#define IMX6UL_CLK_GPIO3 246
+#define IMX6UL_CLK_GPIO4 247
+#define IMX6UL_CLK_GPIO5 248
+#endif
+
+/ {
+    model = "ALIENTEK i.MX6ULL ALPHA";
+
+    panel_power: regulator-panel {
+        compatible = "regulator-fixed";
+        regulator-name = "lcd-3v3";
+        regulator-min-microvolt = <3300000>;
+        regulator-max-microvolt = <3300000>;
+    };
+
+    panel {
+        compatible = "panel-dpi";
+        power-supply = <&panel_power>;
+        width-mm = <154>;
+        height-mm = <86>;
+        data-mapping = "rgb24";
+
+        panel-timing {
+            clock-frequency = <31000000>;
+            hactive = <800>;
+            vactive = <480>;
+            hfront-porch = <40>;
+            hback-porch = <88>;
+            hsync-len = <48>;
+            vfront-porch = <13>;
+            vback-porch = <32>;
+            vsync-len = <3>;
+            hsync-active = <0>;
+            vsync-active = <0>;
+            de-active = <1>;
+            pixelclk-active = <0>;
+        };
+
+        port {
+            panel_in: endpoint {
+                remote-endpoint = <&lcdif_out>;
+            };
+        };
+    };
+};
+
+&gpt1 {
+    compatible = "fsl,imx6ul-gpt", "fsl,imx6dl-gpt";
+};
+
+&gpio1 { clocks = <&clks IMX6UL_CLK_GPIO1>; };
+&gpio2 { clocks = <&clks IMX6UL_CLK_GPIO2>; };
+&gpio3 { clocks = <&clks IMX6UL_CLK_GPIO3>; };
+&gpio4 { clocks = <&clks IMX6UL_CLK_GPIO4>; };
+&gpio5 { clocks = <&clks IMX6UL_CLK_GPIO5>; };
+
+&ecspi3 {
+    /delete-property/ cs-gpio;
+    /delete-property/ dmas;
+    /delete-property/ dma-names;
+    cs-gpios = <&gpio1 20 GPIO_ACTIVE_LOW>;
+};
+
+&lcdif {
+    /delete-property/ display;
+    /delete-node/ display;
+    port {
+        lcdif_out: endpoint {
+            remote-endpoint = <&panel_in>;
+        };
+    };
+};
+
+&ft5426 {
+    interrupts = <9 IRQ_TYPE_EDGE_FALLING>;
+    touchscreen-size-x = <480>;
+    touchscreen-size-y = <800>;
+    touchscreen-swapped-x-y;
+};

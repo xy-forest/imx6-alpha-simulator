@@ -1,0 +1,274 @@
+--- a/hw/arm/mcimx6ul-evk.c
++++ b/hw/arm/mcimx6ul-evk.c
+@@ -12,6 +12,10 @@
+ 
+ #include "qemu/osdep.h"
+ #include "qapi/error.h"
++#include "qemu/bswap.h"
++#include "hw/block/block.h"
++#include "system/block-backend.h"
++#include "hw/core/loader.h"
+ #include "hw/arm/fsl-imx6ul.h"
+ #include "hw/arm/boot.h"
+ #include "hw/core/boards.h"
+@@ -22,6 +26,14 @@
+ #include "qemu/log.h"
+ #include "qemu/module.h"
+ #include "system/qtest.h"
++
++#define TYPE_ALPHA_MACHINE MACHINE_TYPE_NAME("alientek-imx6ull-alpha")
++OBJECT_DECLARE_SIMPLE_TYPE(AlphaMachineState, ALPHA_MACHINE)
++
++struct AlphaMachineState {
++    MachineState parent_obj;
++    bool sd_boot;
++};
+ 
+ #define TYPE_ALPHA_PADS "alientek-alpha-pads"
+ OBJECT_DECLARE_SIMPLE_TYPE(AlphaPads, ALPHA_PADS)
+@@ -216,7 +228,149 @@
+ 
+ type_init(alpha_register_types)
+ 
+-static void imx6ul_board_init(MachineState *machine, bool alpha)
++
++/*
++ * Implement the non-secure i.MX6 SD boot handoff. The reset vector runs DCD
++ * register writes in the guest before branching to the entry declared by IVT.
++ * The factory ROM, HAB authentication, and USB serial downloader are separate.
++ */
++#define IMX6_SD_IVT_OFFSET 0x400
++#define IMX6_IVT_BYTES 32
++#define IMX6_DCD_HEADER_BYTES 4
++#define IMX6_DCD_MAX_BYTES (4 * KiB)
++#define IMX6_IMAGE_MAX_BYTES (16 * MiB)
++
++static bool alpha_boot_range(uint64_t first, uint64_t end,
++                             uint64_t base, uint64_t length)
++{
++    return first >= base && first < end && end <= base + length;
++}
++
++static void alpha_boot_word(GArray *code, uint32_t word)
++{
++    word = cpu_to_le32(word);
++    g_array_append_val(code, word);
++}
++
++static bool alpha_boot_dcd(GArray *code, const uint8_t *dcd, unsigned length,
++                           Error **errp)
++{
++    for (unsigned off = IMX6_DCD_HEADER_BYTES; off < length; ) {
++        if (length - off < IMX6_DCD_HEADER_BYTES) {
++            error_setg(errp, "Truncated i.MX6 DCD instruction header");
++            return false;
++        }
++        unsigned bytes = lduw_be_p(dcd + off + 1);
++        if (bytes < IMX6_DCD_HEADER_BYTES || bytes > length - off) {
++            error_setg(errp, "Invalid i.MX6 DCD instruction length");
++            return false;
++        }
++        if (dcd[off] == 0xc0 && bytes == IMX6_DCD_HEADER_BYTES) {
++            off += bytes;
++            continue;
++        }
++        if (dcd[off] != 0xcc || dcd[off + 3] != 4 ||
++            (bytes - IMX6_DCD_HEADER_BYTES) % 8 != 0) {
++            error_setg(errp, "Unsupported i.MX6 DCD instruction 0x%02x/0x%02x",
++                       dcd[off], dcd[off + 3]);
++            return false;
++        }
++        for (unsigned p = off + IMX6_DCD_HEADER_BYTES; p < off + bytes; p += 8) {
++            alpha_boot_word(code, 0xe59f0008); /* ldr r0, [pc, #8] */
++            alpha_boot_word(code, 0xe59f1008); /* ldr r1, [pc, #8] */
++            alpha_boot_word(code, 0xe5801000); /* str r1, [r0] */
++            alpha_boot_word(code, 0xea000001); /* b to next operation */
++            alpha_boot_word(code, ldl_be_p(dcd + p));
++            alpha_boot_word(code, ldl_be_p(dcd + p + 4));
++        }
++        off += bytes;
++    }
++    return true;
++}
++
++static bool alpha_boot_sd(MachineState *machine, BlockBackend *blk,
++                          Error **errp)
++{
++    uint8_t ivt[IMX6_IVT_BYTES];
++    uint8_t data[12];
++    uint8_t dcd_header[IMX6_DCD_HEADER_BYTES];
++    g_autoptr(GArray) code = g_array_new(false, false, sizeof(uint32_t));
++    g_autofree uint8_t *image = NULL;
++    uint32_t entry, self, boot_data, dcd, start, size;
++    uint64_t end, offset;
++
++    if (!blk || blk_pread(blk, IMX6_SD_IVT_OFFSET, sizeof(ivt), ivt, 0) < 0 ||
++        ivt[0] != 0xd1 || lduw_be_p(ivt + 1) != sizeof(ivt) ||
++        (ivt[3] != 0x40 && ivt[3] != 0x41)) {
++        error_setg(errp, "SD card has no i.MX6 IVT at offset 0x400");
++        return false;
++    }
++    entry = ldl_le_p(ivt + 4);
++    dcd = ldl_le_p(ivt + 12);
++    boot_data = ldl_le_p(ivt + 16);
++    self = ldl_le_p(ivt + 20);
++    if (!self || boot_data < self ||
++        boot_data - self > IMX6_IMAGE_MAX_BYTES ||
++        blk_pread(blk, IMX6_SD_IVT_OFFSET + boot_data - self,
++                  sizeof(data), data, 0) < 0) {
++        error_setg(errp, "Invalid i.MX6 IVT boot data pointer");
++        return false;
++    }
++    start = ldl_le_p(data);
++    size = ldl_le_p(data + 4);
++    end = (uint64_t)start + size;
++    if (ldl_le_p(data + 8) || ldl_le_p(ivt + 24)) {
++        error_setg(errp, "i.MX6 SD boot supports unsigned non-plugin images");
++        return false;
++    }
++    if (size > IMX6_IMAGE_MAX_BYTES ||
++        (!alpha_boot_range(start, end, FSL_IMX6UL_OCRAM_MEM_ADDR,
++                           FSL_IMX6UL_OCRAM_MEM_SIZE) &&
++         !alpha_boot_range(start, end, FSL_IMX6UL_MMDC_ADDR,
++                           machine->ram_size)) ||
++        self < start || self - start > IMX6_SD_IVT_OFFSET ||
++        (uint64_t)boot_data + sizeof(data) > end ||
++        entry < self || (entry & ~1u) >= end || (entry & 3) == 2) {
++        error_setg(errp, "i.MX6 IVT image or entry lies outside the boot load range");
++        return false;
++    }
++    offset = IMX6_SD_IVT_OFFSET - (self - start);
++    image = g_malloc(size);
++    if (blk_pread(blk, offset, size, image, 0) < 0) {
++        error_setg(errp, "Cannot read i.MX6 boot image from SD");
++        return false;
++    }
++
++    if (dcd) {
++        if (dcd < self || (uint64_t)dcd + sizeof(dcd_header) > end) {
++            error_setg(errp, "Invalid i.MX6 DCD pointer");
++            return false;
++        }
++        memcpy(dcd_header, image + dcd - start, sizeof(dcd_header));
++        unsigned length = lduw_be_p(dcd_header + 1);
++        if (dcd_header[0] != 0xd2 ||
++            (dcd_header[3] != 0x40 && dcd_header[3] != 0x41) ||
++            length < sizeof(dcd_header) || length > IMX6_DCD_MAX_BYTES ||
++            (uint64_t)dcd + length > end) {
++            error_setg(errp, "Invalid i.MX6 DCD header");
++            return false;
++        }
++        if (!alpha_boot_dcd(code, image + dcd - start, length, errp)) {
++            return false;
++        }
++    }
++
++    alpha_boot_word(code, 0xe59ff004); /* ldr pc, [pc, #4] */
++    alpha_boot_word(code, 0xe1a00000);
++    alpha_boot_word(code, 0xe1a00000);
++    alpha_boot_word(code, entry);
++    rom_add_blob_fixed("alpha.sd.image", image, size, start);
++    rom_add_blob_fixed("alpha.sd.reset-vector", code->data,
++                       code->len * sizeof(uint32_t), FSL_IMX6UL_ROM_ADDR);
++    return true;
++}
++
++static void imx6ul_board_init(MachineState *machine, bool alpha, bool sd_boot)
+ {
+     static struct arm_boot_info boot_info;
+     FslIMX6ULState *s;
+@@ -243,6 +397,11 @@
+                              &error_fatal);
+     object_property_set_uint(OBJECT(s), "ram-size", machine->ram_size,
+                              &error_fatal);
++    if (sd_boot) {
++        /* BOOT_CFG1 selects SD; BOOT_CFG2 selects uSDHC2. */
++        s->src.sbmr1 = 0x00000840;
++        s->src.sbmr2 = 0x02000000;
++    }
+     sysbus_realize_and_unref(SYS_BUS_DEVICE(s), &error_fatal);
+ 
+     if (alpha) {
+@@ -268,6 +427,9 @@
+ 
+         di = drive_get(IF_SD, 0, i);
+         blk = di ? blk_by_legacy_dinfo(di) : NULL;
++        if (sd_boot && i == 1 && !alpha_boot_sd(machine, blk, &error_fatal)) {
++            return;
++        }
+         bus = qdev_get_child_bus(DEVICE(&s->usdhc[i]), "sd-bus");
+         carddev = qdev_new(TYPE_SD_CARD);
+         qdev_prop_set_drive_err(carddev, "drive", blk, &error_fatal);
+@@ -281,12 +443,17 @@
+ 
+ static void mcimx6ul_evk_init(MachineState *machine)
+ {
+-    imx6ul_board_init(machine, false);
++    imx6ul_board_init(machine, false, false);
+ }
+ 
+ static void alientek_alpha_init(MachineState *machine)
+ {
+-    imx6ul_board_init(machine, true);
++    AlphaMachineState *alpha = ALPHA_MACHINE(machine);
++    if (alpha->sd_boot && machine->kernel_filename) {
++        error_report("Choose either sd-boot or -kernel");
++        exit(1);
++    }
++    imx6ul_board_init(machine, true, alpha->sd_boot);
+ }
+ 
+ static void mcimx6ul_evk_machine_init(MachineClass *mc)
+@@ -301,12 +468,27 @@
+ 
+ DEFINE_MACHINE("mcimx6ul-evk", mcimx6ul_evk_machine_init)
+ 
++static bool alpha_get_sd_boot(Object *obj, Error **errp)
++{
++    return ALPHA_MACHINE(obj)->sd_boot;
++}
++
++static void alpha_set_sd_boot(Object *obj, bool enabled, Error **errp)
++{
++    ALPHA_MACHINE(obj)->sd_boot = enabled;
++}
++
+ static void alientek_alpha_machine_init(MachineClass *mc)
+ {
+     mcimx6ul_evk_machine_init(mc);
+     mc->desc = "ALIENTEK i.MX6ULL ALPHA (Cortex-A7)";
+     mc->init = alientek_alpha_init;
+     mc->default_ram_id = "alientek-alpha.ram";
+-}
+-
+-DEFINE_MACHINE("alientek-imx6ull-alpha", alientek_alpha_machine_init)
++    object_class_property_add_bool(OBJECT_CLASS(mc), "sd-boot",
++                                   alpha_get_sd_boot, alpha_set_sd_boot);
++    object_class_property_set_description(OBJECT_CLASS(mc), "sd-boot",
++                                          "Boot an i.MX6 IVT image from uSDHC2");
++}
++
++DEFINE_MACHINE_EXTENDED("alientek-imx6ull-alpha", MACHINE, AlphaMachineState,
++                        alientek_alpha_machine_init, false, false, NULL)
+--- a/hw/misc/imx6_src.c
++++ b/hw/misc/imx6_src.c
+@@ -82,6 +82,8 @@
+ 
+     /* Set reset values */
+     s->regs[SRC_SCR] = 0x521;
++    s->regs[SRC_SBMR1] = s->sbmr1;
++    s->regs[SRC_SBMR2] = s->sbmr2;
+     s->regs[SRC_SRSR] = 0x1;
+     s->regs[SRC_SIMR] = 0x1F;
+ }
+--- a/include/hw/misc/imx6_src.h
++++ b/include/hw/misc/imx6_src.h
+@@ -68,6 +68,8 @@
+     MemoryRegion iomem;
+ 
+     uint32_t regs[SRC_MAX];
++    uint32_t sbmr1;
++    uint32_t sbmr2;
+ 
+ };
+ 

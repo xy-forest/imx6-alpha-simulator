@@ -1,0 +1,28 @@
+--- a/include/net.h
++++ b/include/net.h
+@@ -326,6 +326,7 @@
+ 
+ /*
+  *	Internet Protocol (IP) header.
++ *	An Ethernet header leaves the IP header only 2-byte aligned.
+  */
+ struct ip_hdr {
+ 	u8		ip_hl_v;	/* header length and version	*/
+@@ -338,7 +339,7 @@
+ 	u16		ip_sum;		/* checksum			*/
+ 	struct in_addr	ip_src;		/* Source IP address		*/
+ 	struct in_addr	ip_dst;		/* Destination IP address	*/
+-};
++} __packed __aligned(2);
+ 
+ #define IP_OFFS		0x1fff /* ip offset *= 8 */
+ #define IP_FLAGS	0xe000 /* first 3 bits */
+@@ -366,7 +367,7 @@
+ 	u16		udp_dst;	/* UDP destination port		*/
+ 	u16		udp_len;	/* Length of UDP packet		*/
+ 	u16		udp_xsum;	/* Checksum			*/
+-};
++} __packed __aligned(2);
+ 
+ #define IP_UDP_HDR_SIZE		(sizeof(struct ip_udp_hdr))
+ #define UDP_HDR_SIZE		(IP_UDP_HDR_SIZE - IP_HDR_SIZE)

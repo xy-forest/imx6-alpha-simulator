@@ -1,0 +1,192 @@
+--- a/hw/arm/mcimx6ul-evk.c
++++ b/hw/arm/mcimx6ul-evk.c
+@@ -643,6 +643,7 @@
+                                     qdev_get_gpio_in_named(flash, SSI_GPIO_CS, 0));
+         I2CSlave *light = i2c_slave_new("alientek-ap3216c", 0x1e);
+         I2CSlave *touch = i2c_slave_new("alientek-ft5426", 0x38);
++        I2CSlave *codec = i2c_slave_new("wm8960", 0x1a);
+         pads = ALPHA_PADS(object_new(TYPE_ALPHA_PADS));
+         pads->soc = s;
+         object_property_add_child(OBJECT(machine), "alpha-io", OBJECT(pads));
+@@ -657,6 +658,8 @@
+         qdev_connect_gpio_out(DEVICE(&s->gpio[4]), 9, panel_reset);
+         qdev_connect_gpio_out_named(DEVICE(&s->gpio[4]), "direction", 9, panel_reset);
+         i2c_slave_realize_and_unref(touch, s->i2c[1].bus, &error_fatal);
++        object_property_add_child(OBJECT(machine), "audio-codec", OBJECT(codec));
++        i2c_slave_realize_and_unref(codec, s->i2c[1].bus, &error_fatal);
+         DeviceState *motion = qdev_new("alientek-icm20608");
+         object_property_add_child(OBJECT(machine), "motion-sensor", OBJECT(motion));
+         ssi_realize_and_unref(motion, s->spi[2].bus, &error_fatal);
+--- a/hw/i2c/meson.build
++++ b/hw/i2c/meson.build
+@@ -7,7 +7,8 @@
+ i2c_ss.add(when: 'CONFIG_BITBANG_I2C', if_true: files('bitbang_i2c.c'))
+ i2c_ss.add(when: 'CONFIG_EXYNOS4', if_true: files('exynos4210_i2c.c'))
+ i2c_ss.add(when: 'CONFIG_IMX_I2C', if_true: files('imx_i2c.c'))
+-i2c_ss.add(when: 'CONFIG_FSL_IMX6UL', if_true: files('alientek-ap3216c.c', 'alientek-ft5426.c'))
++i2c_ss.add(when: 'CONFIG_FSL_IMX6UL', if_true: files('alientek-ap3216c.c', 'alientek-ft5426.c',
++                                             'wm8960.c'))
+ i2c_ss.add(when: 'CONFIG_MPC_I2C', if_true: files('mpc_i2c.c'))
+ i2c_ss.add(when: 'CONFIG_ALLWINNER_I2C', if_true: files('allwinner-i2c.c'))
+ i2c_ss.add(when: 'CONFIG_NRF51_SOC', if_true: files('microbit_i2c.c'))
+--- a/hw/i2c/trace-events
++++ b/hw/i2c/trace-events
+@@ -61,3 +61,7 @@
+ 
+ imx_i2c_read(const char *id, const char *reg, uint64_t ofs, uint64_t value) "%s:[%s (0x%" PRIx64 ")] -> 0x%02" PRIx64
+ imx_i2c_write(const char *id, const char *reg, uint64_t ofs, uint64_t value) "%s:[%s (0x%" PRIx64 ")] <- 0x%02" PRIx64
++
++# wm8960.c
++wm8960_reset(void) "reset control registers"
++wm8960_write(unsigned int reg, uint16_t value) "register=0x%02x value=0x%03x"
+--- /dev/null
++++ b/hw/i2c/wm8960.c
+@@ -0,0 +1,148 @@
++/*
++ * WM8960 stereo codec two-wire control interface
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "hw/i2c/i2c.h"
++#include "migration/vmstate.h"
++#include "qemu/module.h"
++#include "trace.h"
++
++#define TYPE_WM8960 "wm8960"
++OBJECT_DECLARE_SIMPLE_TYPE(WM8960State, WM8960)
++
++#define WM8960_RESET 0x0f
++#define WM8960_REGISTERS 0x38
++
++struct WM8960State {
++    I2CSlave parent_obj;
++    uint16_t registers[WM8960_REGISTERS];
++    uint8_t bytes_received;
++    uint8_t address_and_data;
++};
++
++/* WM8960 data sheet, register map, power-on values. */
++static const uint16_t register_defaults[WM8960_REGISTERS] = {
++    [0x00] = 0x097, [0x01] = 0x097, [0x05] = 0x008, [0x07] = 0x00a,
++    [0x08] = 0x1c0, [0x0a] = 0x0ff, [0x0b] = 0x0ff, [0x11] = 0x07b,
++    [0x12] = 0x100, [0x13] = 0x032, [0x15] = 0x0c3, [0x16] = 0x0c3,
++    [0x17] = 0x1c0, [0x20] = 0x100, [0x21] = 0x100, [0x22] = 0x050,
++    [0x23] = 0x050, [0x24] = 0x050, [0x25] = 0x050, [0x2a] = 0x040,
++    [0x2d] = 0x050, [0x2e] = 0x050, [0x30] = 0x002, [0x31] = 0x037,
++    [0x32] = 0x04d, [0x33] = 0x080, [0x34] = 0x008, [0x35] = 0x031,
++    [0x36] = 0x026, [0x37] = 0x0e9,
++};
++
++static bool wm8960_writable(unsigned int reg)
++{
++    switch (reg) {
++    case 0x00 ... 0x0b:
++    case 0x10 ... 0x1d:
++    case 0x20 ... 0x22:
++    case 0x25 ... 0x31:
++    case 0x33 ... 0x37:
++        return true;
++    default:
++        return false;
++    }
++}
++
++static void wm8960_reset_registers(WM8960State *s)
++{
++    memcpy(s->registers, register_defaults, sizeof(s->registers));
++    trace_wm8960_reset();
++}
++
++static void wm8960_reset(DeviceState *dev)
++{
++    WM8960State *s = WM8960(dev);
++
++    wm8960_reset_registers(s);
++    s->bytes_received = 0;
++    s->address_and_data = 0;
++}
++
++static int wm8960_event(I2CSlave *slave, enum i2c_event event)
++{
++    WM8960State *s = WM8960(slave);
++
++    switch (event) {
++    case I2C_START_RECV:
++        return 1; /* The codec acknowledges only write addresses. */
++    case I2C_START_SEND:
++    case I2C_FINISH:
++        s->bytes_received = 0;
++        break;
++    default:
++        break;
++    }
++    return 0;
++}
++
++static int wm8960_send(I2CSlave *slave, uint8_t byte)
++{
++    WM8960State *s = WM8960(slave);
++
++    switch (s->bytes_received) {
++    case 0:
++        s->address_and_data = byte;
++        s->bytes_received = 1;
++        return 0;
++    case 1: {
++        unsigned int reg = s->address_and_data >> 1;
++        uint16_t value = ((s->address_and_data & 1) << 8) | byte;
++
++        s->bytes_received = 2;
++        if (reg == WM8960_RESET) {
++            wm8960_reset_registers(s);
++        } else if (wm8960_writable(reg)) {
++            s->registers[reg] = value;
++        }
++        trace_wm8960_write(reg, value);
++        return 0;
++    }
++    default:
++        return 1;
++    }
++}
++
++static const VMStateDescription vmstate_wm8960 = {
++    .name = TYPE_WM8960,
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .fields = (const VMStateField[]) {
++        VMSTATE_I2C_SLAVE(parent_obj, WM8960State),
++        VMSTATE_UINT16_ARRAY(registers, WM8960State, WM8960_REGISTERS),
++        VMSTATE_UINT8(bytes_received, WM8960State),
++        VMSTATE_UINT8(address_and_data, WM8960State),
++        VMSTATE_END_OF_LIST()
++    },
++};
++
++static void wm8960_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++    I2CSlaveClass *sc = I2C_SLAVE_CLASS(klass);
++
++    dc->desc = "WM8960 stereo audio codec";
++    dc->vmsd = &vmstate_wm8960;
++    device_class_set_legacy_reset(dc, wm8960_reset);
++    sc->event = wm8960_event;
++    sc->send = wm8960_send;
++}
++
++static const TypeInfo wm8960_type = {
++    .name = TYPE_WM8960,
++    .parent = TYPE_I2C_SLAVE,
++    .instance_size = sizeof(WM8960State),
++    .class_init = wm8960_class_init,
++};
++
++static void wm8960_register_types(void)
++{
++    type_register_static(&wm8960_type);
++}
++
++type_init(wm8960_register_types)

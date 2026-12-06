@@ -1,0 +1,372 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="author" content="xinyan">
+<title>IMX6 Alpha v2.2 开发板模拟器使用手册</title>
+<style>
+@page {
+  size: A4;
+  margin: 18mm 20mm 17mm;
+  @bottom-center {
+    content: counter(page);
+    font: 10pt "Times New Roman", serif;
+    color: #333;
+  }
+}
+@page :first { @bottom-center { content: none; } }
+* { box-sizing: border-box; }
+body {
+  margin: 0 auto;
+  max-width: 820px;
+  color: #171717;
+  font: 11.5pt/1.46 "Times New Roman","Songti SC",SimSun,serif;
+}
+.cover { break-after: page; }
+.keep { break-inside: avoid; }
+h1,h2,h3 {
+  margin: 0;
+  font-family: "Times New Roman","Heiti SC",SimHei,"PingFang SC",sans-serif;
+  font-weight: 650;
+  line-height: 1.3;
+  break-after: avoid;
+}
+h1 { font-size: 27pt; text-align: center; }
+h2 { font-size: 16pt; margin: 7mm 0 2.8mm; }
+h3 { font-size: 12pt; margin: 4mm 0 1.5mm; }
+p { margin: 0 0 2.2mm; }
+p,li { orphans: 2; widows: 2; }
+a { color: #171717; text-underline-offset: 2px; }
+ol,ul { padding-left: 1.65em; margin: 1mm 0 2.3mm; }
+li + li { margin-top: 1.2mm; }
+code,pre { font: 9.7pt/1.43 Menlo,Consolas,monospace; }
+code { overflow-wrap: anywhere; }
+pre { white-space: pre-wrap; margin: 1.8mm 0 2.6mm 5mm; break-inside: avoid; }
+li pre { margin-left: 0; }
+table {
+  border-collapse: collapse;
+  width: 100%;
+  margin: 2mm 0 3.4mm;
+  font-size: 10.8pt;
+  border-top: .75pt solid #222;
+  border-bottom: .75pt solid #222;
+  break-inside: avoid;
+}
+th,td { text-align: left; vertical-align: top; padding: 1.5mm 2mm; }
+th { border-bottom: .5pt solid #444; font-weight: bold; }
+tbody tr + tr td { border-top: .45pt solid #c4c4c4; }
+th:first-child, td:first-child { width: 29%; }
+figure { margin: 3mm 0; break-inside: avoid; }
+figure img { display: block; margin: auto; max-width: 100%; max-height: 78mm; }
+figure.compact img { max-height: 33mm; }
+figure.settings img { max-height: 64mm; }
+figure.qt img { max-height: 60mm; }
+figcaption { margin: 1.4mm 0 0; font-size: 10.5pt; text-align: center; }
+.cover { padding-top: 27mm; }
+.subtitle {
+  margin: 3.5mm 0 5mm;
+  font: 600 17pt/1.4 "Times New Roman","Heiti SC",SimHei,"PingFang SC",sans-serif;
+  text-align: center;
+}
+.credits { font-size: 10.5pt; text-align: center; }
+.cover-detail { margin: 13mm 0 10mm; }
+.cover h2 { font-size: 14pt; margin: 0 0 3mm; }
+.contents { margin: 0; padding: 0; list-style: none; }
+.contents li { display: flex; align-items: baseline; gap: 2.5mm; margin: 0 0 2.25mm; }
+.contents li::before { content: ""; order: 1; flex: 1; border-bottom: .65pt dotted #666; }
+.contents a { text-decoration: none; }
+.contents a:focus-visible, .contents a:hover { text-decoration: underline; }
+.contents span { order: 2; min-width: 2em; text-align: right; }
+@media print { body { max-width: none; } }
+</style>
+</head>
+<body>
+<article class="cover">
+  <h1>IMX6 Alpha v2.2</h1>
+  <p class="subtitle">开发板模拟器使用手册</p>
+  <p class="credits">作者 xinyan　© 2026 xinyan 版权所有</p>
+  <div class="cover-detail">
+    <p>模拟正点原子 i.MX6ULL ALPHA v2.2 开发板。可以运行 ARM 裸机程序和 Linux，在窗口里操作 LCD、UART1 和网口。</p>
+    <p>支持 Windows x64 和 Apple 芯片 Mac。Windows 用户也可以在 WSL 2 里编译程序。</p>
+  </div>
+  <h2>目录</h2>
+  <nav aria-label="目录">
+    <ol class="contents">
+      <li><a href="#installation">安装与首次运行</a><span>2</span></li>
+      <li><a href="#controls">界面与运行控制</a><span>3</span></li>
+      <li><a href="#bare-metal">运行和调试裸机程序</a><span>3</span></li>
+      <li><a href="#boot">系统启动与实验配置</a><span>4</span></li>
+      <li><a href="#connections">串口与网络连接</a><span>5</span></li>
+      <li><a href="#transfer">文件传输与 TFTP</a><span>6</span></li>
+      <li><a href="#wsl">在 WSL 2 中开发</a><span>6</span></li>
+      <li><a href="#linux-apps">运行板端 Linux 程序</a><span>7</span></li>
+      <li><a href="#qt-example">Qt 联调示例</a><span>8–9</span></li>
+      <li><a href="#troubleshooting">故障排查</a><span>10</span></li>
+    </ol>
+  </nav>
+</article>
+
+<article>
+  <h2 id="installation">安装与首次运行</h2>
+  <p>把 ZIP 里的文件全部解压，再打开里面的应用。</p>
+  <table>
+    <thead><tr><th>平台</th><th>发布包与启动入口</th></tr></thead>
+    <tbody>
+      <tr><td>Windows x64</td><td><code>IMX6-Alpha-Windows-x64.zip</code><br>双击 <code>IMX6 Alpha.exe</code>。打不开时，双击同目录的 <code>Start-ALPHA.bat</code>。</td></tr>
+      <tr><td>Apple 芯片 Mac</td><td><code>IMX6-Alpha-macOS-arm64.zip</code><br>打开 <code>IMX6 Alpha.app</code>。</td></tr>
+    </tbody>
+  </table>
+  <h3>启动 Linux 示例桌面</h3>
+  <ol>
+    <li>保留默认的「Linux 示例桌面」，选择「启动板子」。</li>
+    <li>开机日志会出现在右侧 UART1。等左侧 LCD 出现桌面，就可以打开终端或计算器。</li>
+    <li>看到右侧出现 <code>/ #</code> 后，在底部输入 <code>uname -m</code> 并按回车。应看到 <code>armv7l</code>。</li>
+  </ol>
+  <figure><img src="assets/main-window.png" alt="模拟器主窗口中的 LCD、启动状态和 UART1"><figcaption>图 1　Linux 示例桌面与 UART1</figcaption></figure>
+  <p class="note">Windows 用户也可从 Ubuntu 终端启动应用并交叉编译。参见<a href="#wsl">在 WSL 2 中开发</a>。</p>
+</article>
+
+<article>
+  <h2 id="controls">界面与运行控制</h2>
+  <table>
+    <thead><tr><th>界面入口</th><th>用途</th></tr></thead>
+    <tbody>
+      <tr><td>选择启动文件</td><td>选择汇编源文件、裸机 ELF 或 BIN、SD/eMMC 镜像或 Linux 启动文件目录。</td></tr>
+      <tr><td>启动板子</td><td>启动选中的程序或镜像。选中汇编源码后，按钮变为「汇编并运行」。</td></tr>
+      <tr><td>复位 / 停止</td><td>点「复位」会重启板子，本次运行中写入虚拟磁盘的数据还在。点「停止」会清除这些数据。</td></tr>
+      <tr><td>板卡选项</td><td>设置镜像介质、裸机装载地址、外接介质、GDB 和传感器输入。</td></tr>
+      <tr><td>连接电脑</td><td>开放本机串口、启用模拟网口、设置端口映射或传送文件。</td></tr>
+      <tr><td>实验配置</td><td>保存或打开启动文件与板卡设置。参见<a href="#profiles">实验配置</a>。</td></tr>
+    </tbody>
+  </table>
+  <h3>操作虚拟外设</h3>
+  <p>用鼠标点 LCD，和在板子上点触屏一样。需要放大时，可以点「独立窗口」。LED0 和蜂鸣器的状态在窗口左下角。用鼠标按住「按住 KEY0」，松开鼠标就相当于松开按键。</p>
+  <h3>在 UART1 中输入命令</h3>
+  <p>启动 Linux 后，等串口出现命令提示符。在右下方输入命令，勾选「回车」，再按回车键或点「发送」。板端的输出会显示在上方。</p>
+  <h3>连接 USB 键盘或存储介质</h3>
+  <p>启动前在「板卡选项」的「启动与介质」设置 USB 键盘、USB 磁盘镜像或 QSPI NOR 镜像。使用 USB 键盘时，先点击 LCD 再输入。QSPI NOR 镜像大小为 <code>32 MiB</code>。</p>
+  <p>启动 Linux 后，可在 UART1 中执行 <code>ls /dev/sd*</code> 查 USB 磁盘，执行 <code>cat /proc/mtd</code> 查 NOR。</p>
+</article>
+
+<article>
+  <h2 id="bare-metal">运行和调试裸机程序</h2>
+  <p>板子在运行时，先点「停止」，再点「选择启动文件」。</p>
+  <table>
+    <thead><tr><th>文件</th><th>启动方式</th></tr></thead>
+    <tbody>
+      <tr><td><code>.s</code> / <code>.S</code></td><td>选择「汇编源码」，点击「汇编并运行」。</td></tr>
+      <tr><td><code>.elf</code></td><td>选择「ARM 裸机程序」。装载地址和入口从 ELF 文件读取。</td></tr>
+      <tr><td><code>.bin</code></td><td>选择「ARM 裸机程序」。在「板卡选项」中填写链接时使用的裸机装载地址，再启动。</td></tr>
+    </tbody>
+  </table>
+  <div class="keep">
+  <h3>运行汇编点灯示例</h3>
+  <ol>
+    <li>选择发布包中的 <code>examples/led.S</code>。</li>
+    <li>点「汇编并运行」，看左下角是否显示「LED0 亮」。这个程序只控制 LED，LCD 仍是黑屏。</li>
+    <li>改完源码后先保存，再点「停止」和「汇编并运行」。汇编或链接出错时，在右侧查看报错。</li>
+  </ol>
+  </div>
+  <figure class="compact"><img src="assets/assembly-buttons.png" alt="汇编并运行与实验配置入口"><figcaption>图 2　汇编程序运行入口</figcaption></figure>
+  <p>汇编入口需声明为全局符号 <code>_start</code>。默认装载地址为 <code>0x80000000</code>，可在「裸机装载地址」中修改。源文件同目录有同名 <code>.ld</code> 时，模拟器采用该链接脚本。大写 <code>.S</code> 可以用 <code>#include</code> 和 <code>#define</code>。</p>
+  <h3>使用 GDB 调试</h3>
+  <p>启动前将「GDB 本机端口」设为 <code>1234</code>。需要从第一条指令开始调试时，勾选「启动时暂停 CPU，等待调试器」。启动后，在电脑上的 ARM GDB 中连接并单步执行。</p>
+  <pre>target remote 127.0.0.1:1234
+stepi</pre>
+</article>
+
+<article>
+  <h2 id="boot">系统启动与实验配置</h2>
+  <h3>加载 Linux 镜像</h3>
+  <table>
+    <thead><tr><th>输入文件</th><th>设置方法</th></tr></thead>
+    <tbody>
+      <tr><td>SD 或 eMMC 镜像</td><td>通过「启动镜像（SD / eMMC）」选择 <code>.img</code> 或 <code>.raw</code> 文件。在「板卡选项」中选择与镜像匹配的介质。</td></tr>
+      <tr><td>独立内核与根文件系统</td><td>将 <code>zImage</code>、<code>.dtb</code> 和 <code>sdcard.img</code> 放在同一目录，通过「Linux 启动文件目录」加载。目录里有多个 <code>.dtb</code> 时，选当前内核和板型对应的文件。</td></tr>
+    </tbody>
+  </table>
+  <figure class="settings"><img src="assets/board-settings.png" alt="板卡设置的启动与介质页"><figcaption>图 3　启动介质与调试选项</figcaption></figure>
+  <h3 id="profiles">保存或恢复实验配置</h3>
+  <ol>
+    <li>选定启动文件并设置板卡选项。从「实验配置」中选择「保存配置」，将 <code>.alpha.json</code> 存到实验目录。</li>
+    <li>恢复配置时先停止虚拟板，再选择「打开配置」。确认启动文件后启动板子。</li>
+    <li>换电脑时，把配置文件、源码和镜像一起复制，保持它们原来的相对位置。单独挪动了源码或镜像，就重新选一次文件，再保存配置。</li>
+  </ol>
+  <p>配置保存启动文件、介质、装载地址、串口、端口映射、GDB 和传感器设置。板上有要保留的文件，先存到电脑，再点「停止」。</p>
+</article>
+
+<article>
+  <h2 id="connections">串口与网络连接</h2>
+  <h3>使用电脑上的串口工具</h3>
+  <p>启动前，在「连接电脑」中勾选「开放本机串口」。开机后，在 UART1 旁复制连接地址。</p>
+  <table>
+    <thead><tr><th>平台</th><th>电脑端设置</th></tr></thead>
+    <tbody>
+      <tr><td>macOS</td><td>打开显示的 <code>/dev/ttys…</code>，设置 <code>115200</code>、<code>8N1</code>。</td></tr>
+      <tr><td>Windows</td><td>使用 TCP 客户端，输入窗口显示的本机地址和端口。</td></tr>
+    </tbody>
+  </table>
+  <h3>启用模拟网口</h3>
+  <p>启动前在「连接电脑」中勾选「启用模拟网口」。Linux 启动后，在 <strong>UART1</strong> 中启用 <code>eth0</code> 并分配地址。</p>
+  <pre>ip link set eth0 up
+udhcpc -n -q -i eth0</pre>
+  <h3>映射板端服务端口</h3>
+  <p>启动前填入端口映射。例如 <code>tcp:18080:8080</code> 将电脑端 <code>127.0.0.1:18080</code> 转发到板端 TCP <code>8080</code>。UDP 规则以 <code>udp</code> 开头。多条规则使用逗号分隔。</p>
+  <p>板端程序要监听板端网口的 IP 地址或 <code>0.0.0.0</code>。板上用 TCP，电脑端也选 TCP。UDP 同理。</p>
+  <h3>检查 TCP 映射</h3>
+  <ol>
+    <li>设置 <code>tcp:18080:8080</code>，启动 Linux 示例桌面并按上文启用板端网口。</li>
+    <li>在 <strong>UART1</strong> 中启动 HTTP 服务。
+      <pre>mkdir -p /tmp/alpha-www
+echo ALPHA-HTTP &gt; /tmp/alpha-www/index.html
+busybox httpd -p 8080 -h /tmp/alpha-www</pre>
+    </li>
+    <li>在<strong>电脑浏览器</strong>打开 <code>http://127.0.0.1:18080/</code>。页面出现 <code>ALPHA-HTTP</code>，就说明电脑能访问板端服务。</li>
+  </ol>
+</article>
+
+<article>
+  <h2 id="transfer">文件传输与 TFTP</h2>
+  <h3>从电脑传文件到 Linux</h3>
+  <ol>
+    <li>启动带模拟网口的 Linux，确认 <code>eth0</code> 已获得地址。网口设置见<a href="#connections">串口与网络连接</a>。</li>
+    <li>打开「连接电脑」，点「从电脑选文件」。选好文件后点「复制命令」。</li>
+    <li>将下载命令粘贴到 <strong>UART1</strong> 执行。文件保存至 <code>/tmp</code>。</li>
+    <li>传完点「停止共享」。要传下一个文件，重新选文件、复制命令。</li>
+  </ol>
+  <figure class="compact"><img src="assets/wsl-hello.png" alt="板端下载文件并执行程序的 UART1 输出"><figcaption>图 4　板端下载并运行可执行文件</figcaption></figure>
+  <h3>通过 U-Boot 下载裸机程序</h3>
+  <ol>
+    <li>把 BIN 放到电脑上的一个文件夹里，再到「连接电脑」里把这个文件夹选为 TFTP 目录。</li>
+    <li>以 SD 卡模式启动 <code>alientek-linux4.img</code>。UART1 出现 U-Boot 倒计时后，发送一个字符打断启动。看到 <code>=&gt;</code> 后就可以输入命令。</li>
+    <li>在 <strong>U-Boot</strong> 中执行以下命令。将 <code>program.bin</code> 换成目录中的文件名。最后两行使用同一个地址，并与程序的链接地址对应。
+      <pre>setenv ethaddr 52:54:00:12:34:56
+setenv ipaddr 10.0.2.15
+setenv serverip 10.0.2.2
+setenv netmask 255.255.255.0
+tftpboot 0x82000000 program.bin
+go 0x82000000</pre>
+    </li>
+  </ol>
+</article>
+
+<article>
+  <h2 id="wsl">在 WSL 2 中开发</h2>
+  <p>在 Ubuntu 中编译 ARM 程序，由 Windows 版模拟器加载。下面以 <code>C:\ALPHA</code> 为例，启动脚本 <code>Start-ALPHA-wsl.sh</code> 在这个目录下。</p>
+  <h3>检查 WSL 版本</h3>
+  <p>在 <strong>Windows PowerShell</strong> 中运行 <code>wsl -l -v</code>，确认 Ubuntu 的 <code>VERSION</code> 为 <code>2</code>。首次安装时，在管理员 PowerShell 中执行 <code>wsl --install -d Ubuntu</code>，再按提示重启并设置 Ubuntu 用户。</p>
+  <h3>从 Ubuntu 打开模拟器</h3>
+  <p>在 <strong>Ubuntu 终端</strong>中进入解压目录并执行启动脚本。</p>
+  <pre>cd /mnt/c/ALPHA
+bash Start-ALPHA-wsl.sh</pre>
+  <p>启动 Linux 后，可在模拟器 UART1 中执行 <code>uname -m</code> 检查板端架构。</p>
+  <h3>编译和加载裸机 ELF</h3>
+  <p>在 <strong>Ubuntu 终端</strong>装好工具，再进入解压目录编译点灯示例。</p>
+  <pre>sudo apt update
+sudo apt install binutils-arm-linux-gnueabihf \
+  gcc-arm-linux-gnueabihf libc6-dev-armhf-cross
+mkdir -p work
+arm-linux-gnueabihf-as -mcpu=cortex-a7 examples/led.S -o work/led.o
+arm-linux-gnueabihf-ld -n -Ttext=0x80000000 -e _start work/led.o -o work/led.elf</pre>
+  <p>通过窗口中的「ARM 裸机程序」选择 <code>C:\ALPHA\work\led.elf</code>，启动后检查 LED0。也可在 Ubuntu 终端直接启动该 ELF，以下命令在运行 5 秒后退出，退出码为 <code>124</code>。</p>
+  <pre>bash Start-ALPHA-wsl.sh --run ./work/led.elf --timeout 5</pre>
+  <p>该命令将 UART1 接入终端。需要观察 LED 和按键状态时，使用图形界面。</p>
+  <p><a href="https://learn.microsoft.com/zh-cn/windows/wsl/install">Microsoft WSL 安装指南</a></p>
+</article>
+
+<article>
+  <h2 id="linux-apps">运行板端 Linux 程序</h2>
+  <p>用 ARM Linux 工具链编译出 32 位 ARM 程序，再<a href="#transfer">把文件传到板上</a>运行。下面的 C 示例用 <code>-static</code> 把用到的库链接进程序。</p>
+  <h3>编译和运行 C 程序</h3>
+  <ol>
+    <li>在包目录下创建 <code>work/hello.c</code>。
+      <pre>#include &lt;stdio.h&gt;
+int main(void)
+{
+    puts("Hello from ALPHA Linux");
+    return 0;
+}</pre>
+    </li>
+    <li>在<strong>编译终端</strong>执行。使用 WSL 时，先按<a href="#wsl">在 WSL 2 中开发</a>安装工具。
+      <pre>arm-linux-gnueabihf-gcc -O2 -static work/hello.c -o work/hello</pre>
+    </li>
+    <li class="keep">把 <code>work/hello</code> 传到板上。下面两行在 <strong>UART1</strong> 中输入，先加执行权限，再运行。
+      <pre>chmod +x /tmp/hello
+/tmp/hello</pre>
+      程序应打印 <code>Hello from ALPHA Linux</code>。
+    </li>
+  </ol>
+  <h3>运行 Qt 图形程序</h3>
+  <p>启动 Linux 示例桌面。用和镜像匹配的 ARMhf Qt 5 Kit 和目标库编译。把编好的程序和它用到的资源一起传到板上。以下以 <code>myqt</code> 为例，在 <strong>UART1</strong> 中执行。</p>
+  <pre>chmod +x /tmp/myqt
+alpha-xrun /tmp/myqt -platform xcb</pre>
+  <p>在 LCD 上操作程序窗口。使用独立帧缓冲镜像的 Qt 项目见<a href="#qt-example">Qt 联调示例</a>。</p>
+</article>
+
+<article>
+  <h2 id="qt-example">Qt 联调示例</h2>
+  <p><code>examples/QtBoardDebug</code> 包含 Qt 工程、板端服务源码和 ARM 可执行文件。从电脑或 LCD 上的 Qt 窗口发指令，板端接到指令后控制 LED0 和蜂鸣器，再发回结果。</p>
+  <h3>部署板端程序</h3>
+  <ol>
+    <li>选择 <code>alientek-linux4.img</code>，介质设为 SD 卡。镜像位于 Windows 包的 <code>build/images</code>，或 Mac 包的「启动镜像」目录。</li>
+    <li>在「连接电脑」中勾选「启用模拟网口」与「开放本机串口」。填写 <code>tcp:18080:8080,udp:18081:8081</code>，再启动板子。</li>
+    <li>在 <strong>UART1</strong> 中启用 <code>eth0</code> 并获取地址。
+      <pre>ip link set eth0 up
+udhcpc -n -q -i eth0</pre>
+    </li>
+    <li>从 <code>examples/QtBoardDebug/ARM</code> 依次传入 <code>board-agent</code>、<code>QtBoardDebug-armhf</code> 和 <code>NotoSansSC-demo.ttf</code>。每次选一个文件，把复制的命令粘到 UART1。等这个文件传完再传下一个。</li>
+  </ol>
+  <h3>启动 LCD 窗口与板端服务</h3>
+  <p>在 <strong>UART1</strong> 中安装字体并启动 Qt 程序。</p>
+  <pre>mkdir -p /usr/share/fonts/truetype/alpha /var/cache/fontconfig
+cp /tmp/NotoSansSC-demo.ttf /usr/share/fonts/truetype/alpha/
+fc-cache -f /usr/share/fonts/truetype/alpha
+chmod +x /tmp/board-agent /tmp/QtBoardDebug-armhf
+QT_QPA_FONTDIR=/usr/share/fonts/truetype/alpha \
+  qt-linuxfb /tmp/QtBoardDebug-armhf &gt;/tmp/qt.log 2&gt;&amp;1 &amp;</pre>
+  <p>先看 LCD 上有没有 Qt 窗口。有了窗口再启动板端服务。如果窗口没出来，在 UART1 输入 <code>cat /tmp/qt.log</code> 看报错。</p>
+  <pre>exec /tmp/board-agent</pre>
+  <p>串口显示 <code>BOARD-DEMO-READY</code> 后，可从电脑端或 LCD 发送指令。</p>
+</article>
+
+<article>
+  <div class="keep">
+  <h2>Qt 联调操作</h2>
+  <h3>启动电脑端 Qt 窗口</h3>
+  <p>在电脑上的 Qt Creator 中打开 <code>examples/QtBoardDebug/QtBoardDebug.pro</code>，选择本机 Desktop Kit，构建并运行。Kit 需要 Qt Widgets、Qt Network 和 Qt Serial Port。</p>
+  <table>
+    <thead><tr><th>连接方式</th><th>设置与检查</th></tr></thead>
+    <tbody>
+      <tr><td>TCP</td><td>选「TCP 客户端」，连接 <code>127.0.0.1:18080</code>。点「开灯和蜂鸣器」，检查板端状态与 <code>OK LED ON BEEP ON</code> 回复。保持连接并按住 KEY0，应收到 <code>KEY0 PRESSED</code>。</td></tr>
+      <tr><td>UDP</td><td>选「UDP」，远端端口为 <code>18081</code>。勾选「HEX 发送」，发送 <code>53 54 41 54 45 0A</code>，收到回复后，可以看到 LED 和蜂鸣器现在是开还是关。</td></tr>
+      <tr><td>串口</td><td>Mac 选「串口」并填写 UART1 设备地址，设置 <code>115200</code>、<code>8N1</code>。Windows 选「虚拟串口（TCP 接入）」，填写 UART1 显示的地址和端口。发送文本时保留「文本加换行」。</td></tr>
+    </tbody>
+  </table>
+  </div>
+  <h3>在板端 LCD 中操作</h3>
+  <p>在 LCD 上的 Qt 窗口里选「TCP 客户端」，地址填 <code>127.0.0.1</code>，端口填 <code>8080</code>。点「打开」后，可以读状态或开关 LED。这里连的是板上运行的服务。</p>
+  <figure class="qt"><img src="assets/qt-project.png" alt="虚拟 LCD 上的 Qt 串口与网络调试窗口"><figcaption>图 5　板端 Qt 窗口</figcaption></figure>
+  <h3>修改指令</h3>
+  <p>在 <code>main.cpp</code> 中修改按钮发送的字节，在 <code>board_agent.c</code> 中处理相应的指令和回复。如果换了端口，先改板端服务的监听端口，再改模拟器里的映射和电脑端设置。</p>
+</article>
+
+<article>
+  <h2 id="troubleshooting">故障排查</h2>
+  <table>
+    <thead><tr><th>现象</th><th>处理方法</th></tr></thead>
+    <tbody>
+      <tr><td>Windows 应用打不开</td><td>将 ZIP 完整解压到较短的路径，例如 <code>C:\ALPHA</code>。运行 <code>Start-ALPHA.bat</code> 查看报错。</td></tr>
+      <tr><td>Linux 启动后 LCD 黑屏</td><td>先看 UART1 是否有开机输出，再核对「镜像介质」。也可以切回 Linux 示例桌面看 LCD 能否正常显示。跑裸机 GPIO 程序时，直接看左下角的外设状态。</td></tr>
+      <tr><td>汇编或链接报错</td><td>在 UART1 区域查看文件名、行号和错误信息。检查 <code>_start</code> 是否为全局符号，确保引用的源码或同名链接脚本位于正确目录。</td></tr>
+      <tr><td>打开配置后找不到启动文件</td><td>重新选择源码或镜像，再保存配置。复制实验时应保留配置文件与相关文件的目录关系。</td></tr>
+      <tr><td>UART1 区域没有串口地址</td><td>停止板子，勾选「开放本机串口」后重新启动。用本次显示的地址连接。</td></tr>
+      <tr><td>下载文件失败</td><td>执行 <code>ip addr show eth0</code> 查看板端地址。如未分配地址，重新启用网口并执行 DHCP 命令。再次选文件后，复制新生成的下载命令。</td></tr>
+      <tr><td>端口占用或连接失败</td><td>修改映射中的电脑端端口，例如改为 <code>18088</code>，并更新电脑端连接设置。板端继续使用服务的监听端口。</td></tr>
+      <tr><td>板端可执行文件无法运行</td><td>在编译终端检查产物是否为 32 位 ARM ELF，并确认板端执行权限。动态链接程序需与板端库匹配。</td></tr>
+      <tr><td>Qt 窗口未出现</td><td>核对启动镜像和传到板上的三个文件。用 <code>cat /tmp/qt.log</code> 看 Qt 启动时的报错。</td></tr>
+    </tbody>
+  </table>
+  <p>需要进行摄像头采集或 Linux 音频录放实验时，请使用实体板。</p>
+</article>
+</body>
+</html>

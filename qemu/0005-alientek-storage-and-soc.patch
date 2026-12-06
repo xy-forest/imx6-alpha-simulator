@@ -1,0 +1,751 @@
+--- a/hw/arm/mcimx6ul-evk.c
++++ b/hw/arm/mcimx6ul-evk.c
+@@ -12,6 +12,8 @@
+ 
+ #include "qemu/osdep.h"
+ #include "qapi/error.h"
++#include "qapi/qapi-builtin-type-infos.h"
++#include "qapi/visitor.h"
+ #include "qemu/bswap.h"
+ #include "hw/block/block.h"
+ #include "system/block-backend.h"
+@@ -33,6 +35,8 @@
+ struct AlphaMachineState {
+     MachineState parent_obj;
+     bool sd_boot;
++    bool emmc;
++    unsigned boot_slot;
+ };
+ 
+ #define TYPE_ALPHA_PADS "alientek-alpha-pads"
+@@ -41,10 +45,13 @@
+ enum {
+     ALPHA_LED_MUX = 0x068,
+     ALPHA_KEY_MUX = 0x08c,
+-    ALPHA_LED_PAD = 0x2f4,
+-    ALPHA_KEY_PAD = 0x318,
++    ALPHA_I2C_PULLUP_MUX = 0x0b4,
++    ALPHA_LCD_ID_MUX = 0x174,
++    ALPHA_SD_DETECT_MUX = 0x090,
++    ALPHA_MOTION_CS_MUX = 0x094,
+     ALPHA_SNVS_MUX = 0x00c,
+-    ALPHA_SNVS_PAD = 0x050,
++    ALPHA_AIPS3_BASE = 0x0227c000,
++    ALPHA_AIPS3_BYTES = 0x100,
+     ALPHA_SNVS_BASE = 0x02290000,
+     ALPHA_GPIO_MODE = 5,
+     ALPHA_MUX_MASK = 0x1f,
+@@ -54,17 +61,17 @@
+ };
+ 
+ struct AlphaPads {
+-    DeviceState parent_obj;
++    SysBusDevice parent_obj;
+     FslIMX6ULState *soc;
+     qemu_irq touch_reset;
++    qemu_irq motion_cs;
++    bool sd_inserted;
+     MemoryRegion iomuxc;
+     MemoryRegion snvs;
+-    uint32_t led_mux;
+-    uint32_t key_mux;
+-    uint32_t beep_mux;
+-    uint32_t led_pad;
+-    uint32_t key_pad;
+-    uint32_t beep_pad;
++    MemoryRegion aips;
++    uint32_t iomux_regs[FSL_IMX6UL_IOMUXC_SIZE / 4];
++    uint32_t snvs_regs[0x100 / 4];
++    uint32_t aips_regs[ALPHA_AIPS3_BYTES / 4];
+     bool key_pressed;
+ };
+ 
+@@ -75,7 +82,7 @@
+ 
+ static void alpha_update_key(AlphaPads *s)
+ {
+-    int level = alpha_gpio_mode(s->key_mux) && !s->key_pressed;
++    int level = !alpha_gpio_mode(s->iomux_regs[ALPHA_KEY_MUX / 4]) || !s->key_pressed;
+     qemu_set_irq(qdev_get_gpio_in(DEVICE(&s->soc->gpio[0]), ALPHA_KEY_PIN), level);
+ }
+ 
+@@ -90,7 +97,7 @@
+ {
+     AlphaPads *s = ALPHA_PADS(obj);
+     IMXGPIOState *gpio = &s->soc->gpio[0];
+-    return alpha_gpio_mode(s->led_mux) && (gpio->gdir & BIT(ALPHA_LED_PIN)) &&
++    return alpha_gpio_mode(s->iomux_regs[ALPHA_LED_MUX / 4]) && (gpio->gdir & BIT(ALPHA_LED_PIN)) &&
+            !(gpio->dr & BIT(ALPHA_LED_PIN));
+ }
+ 
+@@ -98,24 +105,46 @@
+ {
+     AlphaPads *s = ALPHA_PADS(obj);
+     IMXGPIOState *gpio = &s->soc->gpio[4];
+-    return alpha_gpio_mode(s->beep_mux) && (gpio->gdir & BIT(ALPHA_BEEP_PIN)) &&
++    return alpha_gpio_mode(s->snvs_regs[ALPHA_SNVS_MUX / 4]) && (gpio->gdir & BIT(ALPHA_BEEP_PIN)) &&
+            (gpio->dr & BIT(ALPHA_BEEP_PIN));
+ }
+ 
++static void alpha_update_motion_cs(void *opaque, int line, int level)
++{
++    AlphaPads *s = opaque;
++    IMXGPIOState *gpio = &s->soc->gpio[0];
++    bool selected = alpha_gpio_mode(s->iomux_regs[ALPHA_MOTION_CS_MUX / 4]) &&
++                    (gpio->gdir & BIT(20)) && !(gpio->dr & BIT(20));
++    qemu_set_irq(s->motion_cs, !selected);
++}
++
++static void alpha_update_headers(AlphaPads *s)
++{
++    DeviceState *gpio1 = DEVICE(&s->soc->gpio[0]);
++    for (unsigned pin = 0; pin < 4; pin++) {
++        unsigned index = ALPHA_I2C_PULLUP_MUX / 4 + pin;
++        qemu_set_irq(qdev_get_gpio_in(gpio1, 28 + pin),
++                     alpha_gpio_mode(s->iomux_regs[index]));
++    }
++    qemu_set_irq(qdev_get_gpio_in(gpio1, 19),
++                 !s->sd_inserted || !alpha_gpio_mode(s->iomux_regs[ALPHA_SD_DETECT_MUX / 4]));
++    DeviceState *gpio3 = DEVICE(&s->soc->gpio[2]);
++    qemu_set_irq(qdev_get_gpio_in(gpio3, 28),
++                 alpha_gpio_mode(s->iomux_regs[ALPHA_LCD_ID_MUX / 4]));
++}
++
++static bool alpha_mux_offset(hwaddr offset, bool snvs)
++{
++    return snvs ? offset >= 0x04 && offset <= 0x2c
++                : offset >= 0x14 && offset <= 0x200;
++}
++
+ static uint32_t *alpha_mux_reg(AlphaPads *s, hwaddr offset, bool snvs)
+ {
+-    if (snvs) {
+-        switch (offset) {
+-        case ALPHA_SNVS_MUX: return &s->beep_mux;
+-        case ALPHA_SNVS_PAD: return &s->beep_pad;
+-        }
+-        return NULL;
+-    }
+-    switch (offset) {
+-    case ALPHA_LED_MUX: return &s->led_mux;
+-    case ALPHA_KEY_MUX: return &s->key_mux;
+-    case ALPHA_LED_PAD: return &s->led_pad;
+-    case ALPHA_KEY_PAD: return &s->key_pad;
++    if (alpha_mux_offset(offset, snvs) ||
++        (snvs ? offset >= 0x44 && offset <= 0x70
++              : offset >= 0x244 && offset <= 0x69c)) {
++        return snvs ? &s->snvs_regs[offset / 4] : &s->iomux_regs[offset / 4];
+     }
+     return NULL;
+ }
+@@ -135,17 +164,52 @@
+                       snvs ? " SNVS" : "", offset);
+         return;
+     }
+-    if (reg == &s->led_mux || reg == &s->key_mux || reg == &s->beep_mux) {
++    if (alpha_mux_offset(offset, snvs)) {
+         value &= ALPHA_MUX_MASK;
+     }
+     if (*reg == value) {
+         return;
+     }
+     *reg = value;
+-    if (reg == &s->key_mux) {
++    if (!snvs && offset == ALPHA_KEY_MUX) {
+         alpha_update_key(s);
+     }
+-}
++    if (!snvs && offset == ALPHA_MOTION_CS_MUX) {
++        alpha_update_motion_cs(s, 0, 0);
++    }
++    if (!snvs && (offset == ALPHA_LCD_ID_MUX || offset == ALPHA_SD_DETECT_MUX ||
++                  (offset >= ALPHA_I2C_PULLUP_MUX &&
++                   offset <= ALPHA_I2C_PULLUP_MUX + 12))) {
++        alpha_update_headers(s);
++    }
++}
++
++static bool alpha_aips_reg(hwaddr offset)
++{
++    return offset == 0 || offset == 4 || (offset >= 0x40 && offset <= 0x50);
++}
++
++static uint64_t alpha_aips_read(void *opaque, hwaddr offset, unsigned size)
++{
++    AlphaPads *s = opaque;
++    return alpha_aips_reg(offset) ? s->aips_regs[offset / 4] : 0;
++}
++
++static void alpha_aips_write(void *opaque, hwaddr offset, uint64_t value,
++                             unsigned size)
++{
++    AlphaPads *s = opaque;
++    if (alpha_aips_reg(offset)) {
++        s->aips_regs[offset / 4] = value;
++    }
++}
++
++static const MemoryRegionOps alpha_aips_ops = {
++    .read = alpha_aips_read,
++    .write = alpha_aips_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = { .min_access_size = 4, .max_access_size = 4 },
++};
+ 
+ static uint64_t alpha_main_read(void *opaque, hwaddr offset, unsigned size)
+ {
+@@ -195,9 +259,21 @@
+ static void alpha_pads_reset(DeviceState *dev)
+ {
+     AlphaPads *s = ALPHA_PADS(dev);
+-    s->led_mux = s->key_mux = s->beep_mux = ALPHA_GPIO_MODE;
+-    s->led_pad = s->key_pad = s->beep_pad = 0;
++    memset(s->iomux_regs, 0, sizeof(s->iomux_regs));
++    memset(s->snvs_regs, 0, sizeof(s->snvs_regs));
++    memset(s->aips_regs, 0, sizeof(s->aips_regs));
++    s->aips_regs[0] = s->aips_regs[1] = 0x77777777;
++    s->iomux_regs[ALPHA_LED_MUX / 4] = ALPHA_GPIO_MODE;
++    s->iomux_regs[ALPHA_KEY_MUX / 4] = ALPHA_GPIO_MODE;
++    s->snvs_regs[ALPHA_SNVS_MUX / 4] = ALPHA_GPIO_MODE;
++}
++
++static void alpha_pads_reset_exit(Object *obj, ResetType type)
++{
++    AlphaPads *s = ALPHA_PADS(obj);
+     alpha_update_key(s);
++    alpha_update_headers(s);
++    alpha_update_motion_cs(s, 0, 0);
+ }
+ 
+ static void alpha_pads_realize(DeviceState *dev, Error **errp)
+@@ -211,6 +287,9 @@
+                           "alpha-iomuxc-snvs", 0x100);
+     memory_region_add_subregion_overlap(get_system_memory(), ALPHA_SNVS_BASE,
+                                         &s->snvs, 1);
++    memory_region_init_io(&s->aips, OBJECT(s), &alpha_aips_ops, s,
++                          "alpha-aips3", ALPHA_AIPS3_BYTES);
++    memory_region_add_subregion(get_system_memory(), ALPHA_AIPS3_BASE, &s->aips);
+     qdev_init_gpio_in_named(dev, alpha_key_input, "key", 1);
+ }
+ 
+@@ -220,13 +299,14 @@
+     dc->realize = alpha_pads_realize;
+     dc->user_creatable = false;
+     device_class_set_legacy_reset(dc, alpha_pads_reset);
++    RESETTABLE_CLASS(class)->phases.exit = alpha_pads_reset_exit;
+     object_class_property_add_bool(class, "led-on", alpha_led_on, NULL);
+     object_class_property_add_bool(class, "beep-on", alpha_beep_on, NULL);
+ }
+ 
+ static const TypeInfo alpha_pads_type = {
+     .name = TYPE_ALPHA_PADS,
+-    .parent = TYPE_DEVICE,
++    .parent = TYPE_SYS_BUS_DEVICE,
+     .instance_size = sizeof(AlphaPads),
+     .class_init = alpha_pads_class_init,
+ };
+@@ -380,10 +460,11 @@
+     return true;
+ }
+ 
+-static void imx6ul_board_init(MachineState *machine, bool alpha, bool sd_boot)
++static void imx6ul_board_init(MachineState *machine, AlphaMachineState *alpha)
+ {
+     static struct arm_boot_info boot_info;
+     FslIMX6ULState *s;
++    AlphaPads *pads = NULL;
+     int i;
+ 
+     if (machine->ram_size > FSL_IMX6UL_MMDC_SIZE) {
+@@ -407,21 +488,28 @@
+                              &error_fatal);
+     object_property_set_uint(OBJECT(s), "ram-size", machine->ram_size,
+                              &error_fatal);
+-    if (sd_boot) {
+-        /* BOOT_CFG1 selects SD; BOOT_CFG2 selects uSDHC2. */
+-        s->src.sbmr1 = 0x00000840;
++    if (alpha && alpha->sd_boot) {
++        /* BOOT_CFG1 selects SD or MMC; BOOT_CFG2 selects the uSDHC port. */
++        bool boot_emmc = alpha->boot_slot == 1 && alpha->emmc;
++        s->src.sbmr1 = (alpha->boot_slot << 11) | (boot_emmc ? 0x60 : 0x40);
+         s->src.sbmr2 = 0x02000000;
+     }
++    if (alpha) {
++        s->ccm.digprog = 0x00650000;
++    }
+     sysbus_realize_and_unref(SYS_BUS_DEVICE(s), &error_fatal);
+ 
+     if (alpha) {
++        for (unsigned port = 0; port < ARRAY_SIZE(s->gpio); port++) {
++            qdev_connect_gpio_out_named(DEVICE(&s->ccm), "gpio-clock", port,
++                qdev_get_gpio_in_named(DEVICE(&s->gpio[port]), "clock-enabled", 0));
++        }
+         I2CSlave *light = i2c_slave_new("alientek-ap3216c", 0x1e);
+         I2CSlave *touch = i2c_slave_new("alientek-ft5426", 0x38);
+-        AlphaPads *pads = ALPHA_PADS(object_new(TYPE_ALPHA_PADS));
++        pads = ALPHA_PADS(object_new(TYPE_ALPHA_PADS));
+         pads->soc = s;
+         object_property_add_child(OBJECT(machine), "alpha-io", OBJECT(pads));
+-        qdev_realize(DEVICE(pads), NULL, &error_fatal);
+-        object_unref(OBJECT(pads));
++        sysbus_realize_and_unref(SYS_BUS_DEVICE(pads), &error_fatal);
+         object_property_add_child(OBJECT(machine), "light-sensor", OBJECT(light));
+         qdev_connect_gpio_out(DEVICE(light), 0, qdev_get_gpio_in(DEVICE(&s->gpio[0]), 1));
+         i2c_slave_realize_and_unref(light, s->i2c[0].bus, &error_fatal);
+@@ -432,6 +520,13 @@
+         qdev_connect_gpio_out(DEVICE(&s->gpio[4]), 9, panel_reset);
+         qdev_connect_gpio_out_named(DEVICE(&s->gpio[4]), "direction", 9, panel_reset);
+         i2c_slave_realize_and_unref(touch, s->i2c[1].bus, &error_fatal);
++        DeviceState *motion = qdev_new("alientek-icm20608");
++        object_property_add_child(OBJECT(machine), "motion-sensor", OBJECT(motion));
++        ssi_realize_and_unref(motion, s->spi[2].bus, &error_fatal);
++        pads->motion_cs = qdev_get_gpio_in_named(motion, SSI_GPIO_CS, 0);
++        qemu_irq chip_select = qemu_allocate_irq(alpha_update_motion_cs, pads, 0);
++        qdev_connect_gpio_out(DEVICE(&s->gpio[0]), 20, chip_select);
++        qdev_connect_gpio_out_named(DEVICE(&s->gpio[0]), "direction", 20, chip_select);
+     }
+ 
+     memory_region_add_subregion(get_system_memory(), FSL_IMX6UL_MMDC_ADDR,
+@@ -445,11 +540,18 @@
+ 
+         di = drive_get(IF_SD, 0, i);
+         blk = di ? blk_by_legacy_dinfo(di) : NULL;
+-        if (sd_boot && i == 1 && !alpha_boot_sd(machine, blk, &error_fatal)) {
++        if (alpha && alpha->sd_boot && i == alpha->boot_slot &&
++            !alpha_boot_sd(machine, blk, &error_fatal)) {
+             return;
+         }
++        if (pads && i == 0) {
++            pads->sd_inserted = blk && blk_is_inserted(blk);
++        }
++        if (alpha && alpha->emmc && i == 1 && !blk) {
++            continue;
++        }
+         bus = qdev_get_child_bus(DEVICE(&s->usdhc[i]), "sd-bus");
+-        carddev = qdev_new(TYPE_SD_CARD);
++        carddev = qdev_new(alpha && alpha->emmc && i == 1 ? TYPE_EMMC : TYPE_SD_CARD);
+         qdev_prop_set_drive_err(carddev, "drive", blk, &error_fatal);
+         qdev_realize_and_unref(carddev, bus, &error_fatal);
+     }
+@@ -461,7 +563,7 @@
+ 
+ static void mcimx6ul_evk_init(MachineState *machine)
+ {
+-    imx6ul_board_init(machine, false, false);
++    imx6ul_board_init(machine, NULL);
+ }
+ 
+ static void alientek_alpha_init(MachineState *machine)
+@@ -471,7 +573,7 @@
+         error_report("Choose either sd-boot or -kernel");
+         exit(1);
+     }
+-    imx6ul_board_init(machine, true, alpha->sd_boot);
++    imx6ul_board_init(machine, alpha);
+ }
+ 
+ static void mcimx6ul_evk_machine_init(MachineClass *mc)
+@@ -494,6 +596,30 @@
+ static void alpha_set_sd_boot(Object *obj, bool enabled, Error **errp)
+ {
+     ALPHA_MACHINE(obj)->sd_boot = enabled;
++}
++
++static bool alpha_get_emmc(Object *obj, Error **errp)
++{
++    return ALPHA_MACHINE(obj)->emmc;
++}
++
++static void alpha_set_emmc(Object *obj, bool enabled, Error **errp)
++{
++    ALPHA_MACHINE(obj)->emmc = enabled;
++}
++
++static void alpha_set_boot_slot(Object *obj, Visitor *v, const char *name,
++                                void *opaque, Error **errp)
++{
++    uint8_t slot;
++    if (!visit_type_uint8(v, name, &slot, errp)) {
++        return;
++    }
++    if (slot != 1 && slot != 2) {
++        error_setg(errp, "Expected uSDHC boot port 1 or 2");
++        return;
++    }
++    ALPHA_MACHINE(obj)->boot_slot = slot - 1;
+ }
+ 
+ static void alientek_alpha_machine_init(MachineClass *mc)
+@@ -505,7 +631,15 @@
+     object_class_property_add_bool(OBJECT_CLASS(mc), "sd-boot",
+                                    alpha_get_sd_boot, alpha_set_sd_boot);
+     object_class_property_set_description(OBJECT_CLASS(mc), "sd-boot",
+-                                          "Boot an i.MX6 IVT image from uSDHC2");
++                                          "Boot an i.MX6 IVT image from uSDHC");
++    object_class_property_add_bool(OBJECT_CLASS(mc), "emmc",
++                                   alpha_get_emmc, alpha_set_emmc);
++    object_class_property_set_description(OBJECT_CLASS(mc), "emmc",
++                                          "Use an eMMC device on uSDHC2");
++    object_class_property_add(OBJECT_CLASS(mc), "boot-port", "uint8",
++                              &uint8_type_info, NULL, alpha_set_boot_slot, NULL, NULL);
++    object_class_property_set_description(OBJECT_CLASS(mc), "boot-port",
++                                          "uSDHC port to boot (1 by default)");
+ }
+ 
+ DEFINE_MACHINE_EXTENDED("alientek-imx6ull-alpha", MACHINE, AlphaMachineState,
+--- a/hw/gpio/imx_gpio.c
++++ b/hw/gpio/imx_gpio.c
+@@ -61,18 +61,19 @@
+ 
+ static void imx_gpio_update_int(IMXGPIOState *s)
+ {
++    uint32_t pending = s->clock_disabled ? 0 : s->isr & s->imr;
+     if (s->has_upper_pin_irq) {
+-        qemu_set_irq(s->irq[0], (s->isr & s->imr & 0x0000FFFF) ? 1 : 0);
+-        qemu_set_irq(s->irq[1], (s->isr & s->imr & 0xFFFF0000) ? 1 : 0);
++        qemu_set_irq(s->irq[0], !!(pending & 0x0000FFFF));
++        qemu_set_irq(s->irq[1], !!(pending & 0xFFFF0000));
+     } else {
+-        qemu_set_irq(s->irq[0], (s->isr & s->imr) ? 1 : 0);
++        qemu_set_irq(s->irq[0], !!pending);
+     }
+ }
+ 
+ static void imx_gpio_set_int_line(IMXGPIOState *s, int line, IMXGPIOLevel level)
+ {
+     /* if this signal isn't configured as an input signal, nothing to do */
+-    if (extract32(s->gdir, line, 1)) {
++    if (s->clock_disabled || extract32(s->gdir, line, 1)) {
+         return;
+     }
+ 
+@@ -124,6 +125,16 @@
+     }
+ 
+     imx_gpio_update_int(s);
++}
++
++static void imx_gpio_set_clock(void *opaque, int line, int level)
++{
++    IMXGPIOState *s = IMX_GPIO(opaque);
++    if (s->clock_disabled == !level) {
++        return;
++    }
++    s->clock_disabled = !level;
++    imx_gpio_set_all_int_lines(s);
+ }
+ 
+ static inline void imx_gpio_set_all_output_lines(IMXGPIOState *s)
+@@ -147,6 +158,9 @@
+     IMXGPIOState *s = IMX_GPIO(opaque);
+     uint32_t reg_value = 0;
+ 
++    if (s->clock_disabled) {
++        return 0;
++    }
+     switch (offset) {
+     case DR_ADDR:
+         /*
+@@ -207,6 +221,9 @@
+ {
+     IMXGPIOState *s = IMX_GPIO(opaque);
+ 
++    if (s->clock_disabled) {
++        return;
++    }
+     trace_imx_gpio_write(DEVICE(s)->canonical_path, imx_gpio_reg_name(offset),
+                          value);
+ 
+@@ -315,6 +332,7 @@
+                           TYPE_IMX_GPIO, IMX_GPIO_MEM_SIZE);
+ 
+     qdev_init_gpio_in(DEVICE(s), imx_gpio_set, IMX_GPIO_PIN_COUNT);
++    qdev_init_gpio_in_named(dev, imx_gpio_set_clock, "clock-enabled", 1);
+     qdev_init_gpio_out(DEVICE(s), s->output, IMX_GPIO_PIN_COUNT);
+     qdev_init_gpio_out_named(DEVICE(s), s->direction, "direction", IMX_GPIO_PIN_COUNT);
+ 
+--- a/include/hw/gpio/imx_gpio.h
++++ b/include/hw/gpio/imx_gpio.h
+@@ -53,6 +53,7 @@
+     uint64_t icr;
+     uint32_t imr;
+     uint32_t isr;
++    bool clock_disabled;
+     bool has_edge_sel;
+     uint32_t edge_sel;
+     bool has_upper_pin_irq;
+--- a/hw/misc/imx6ul_ccm.c
++++ b/hw/misc/imx6ul_ccm.c
+@@ -11,6 +11,7 @@
+  */
+ 
+ #include "qemu/osdep.h"
++#include "hw/core/irq.h"
+ #include "hw/core/registerfields.h"
+ #include "migration/vmstate.h"
+ #include "hw/misc/imx6ul_ccm.h"
+@@ -522,6 +523,9 @@
+     case CLK_32k:
+         freq = CKIL_FREQ;
+         break;
++    case CLK_HIGH:
++        freq = CKIH_FREQ;
++        break;
+     default:
+         qemu_log_mask(LOG_GUEST_ERROR, "[%s]%s: unsupported clock %d\n",
+                       TYPE_IMX6UL_CCM, __func__, clock);
+@@ -531,6 +535,18 @@
+     trace_ccm_clock_freq(clock, freq);
+ 
+     return freq;
++}
++
++static void imx6ul_ccm_update_gpio_clocks(IMX6ULCCMState *s)
++{
++    static const struct { unsigned reg, shift; } gates[] = {
++        { CCM_CCGR1, 26 }, { CCM_CCGR0, 30 }, { CCM_CCGR2, 26 },
++        { CCM_CCGR3, 12 }, { CCM_CCGR1, 30 },
++    };
++    for (unsigned pin = 0; pin < ARRAY_SIZE(gates); pin++) {
++        unsigned gate = (s->ccm[gates[pin].reg] >> gates[pin].shift) & 3;
++        qemu_set_irq(s->gpio_clock[pin], gate != 0);
++    }
+ }
+ 
+ static void imx6ul_ccm_reset(DeviceState *dev)
+@@ -570,6 +586,7 @@
+     s->ccm[CCM_CCGR5] = 0xFFFFFFFF;
+     s->ccm[CCM_CCGR6] = 0xFFFFFFFF;
+     s->ccm[CCM_CMEOR] = 0xFFFFFFFF;
++    imx6ul_ccm_update_gpio_clocks(s);
+ 
+     s->analog[CCM_ANALOG_PLL_ARM] = 0x00013063;
+     s->analog[CCM_ANALOG_PLL_USB1] = 0x00012000;
+@@ -605,7 +622,7 @@
+     s->analog[USB_ANALOG_USB2_VBUS_DETECT] = 0x01000004;
+     s->analog[USB_ANALOG_USB2_CHRG_DETECT] = 0x00000000;
+     s->analog[USB_ANALOG_USB2_MISC] = 0x00000002;
+-    s->analog[USB_ANALOG_DIGPROG] = 0x00640000;
++    s->analog[USB_ANALOG_DIGPROG] = s->digprog ? s->digprog : 0x00640000;
+ 
+     /* all PLLs need to be locked */
+     s->analog[CCM_ANALOG_PLL_ARM]   |= CCM_ANALOG_PLL_LOCK;
+@@ -648,6 +665,9 @@
+ 
+     s->ccm[index] = (s->ccm[index] & ccm_mask[index]) |
+                            ((uint32_t)value & ~ccm_mask[index]);
++    if (index >= CCM_CCGR0 && index <= CCM_CCGR3) {
++        imx6ul_ccm_update_gpio_clocks(s);
++    }
+ }
+ 
+ static uint64_t imx6ul_analog_read(void *opaque, hwaddr offset, unsigned size)
+@@ -901,6 +921,7 @@
+     /* Add the ANALOG as a subregion at offset 0x4000 */
+     memory_region_add_subregion(&s->container, 0x4000, &s->ioanalog);
+ 
++    qdev_init_gpio_out_named(DEVICE(obj), s->gpio_clock, "gpio-clock", 5);
+     sysbus_init_mmio(sd, &s->container);
+ }
+ 
+--- a/include/hw/misc/imx6ul_ccm.h
++++ b/include/hw/misc/imx6ul_ccm.h
+@@ -219,6 +219,8 @@
+     MemoryRegion ioccm;
+     MemoryRegion ioanalog;
+ 
++    uint32_t digprog;
++    qemu_irq gpio_clock[5];
+     uint32_t ccm[CCM_MAX];
+     uint32_t analog[CCM_ANALOG_MAX];
+ 
+--- a/hw/timer/imx_gpt.c
++++ b/hw/timer/imx_gpt.c
+@@ -113,7 +113,7 @@
+     CLK_IPG_HIGH,  /* 010 ipg_clk_highfreq */
+     CLK_EXT,       /* 011 External clock */
+     CLK_32k,       /* 100 ipg_clk_32k */
+-    CLK_NONE,      /* 101 not defined */
++    CLK_HIGH,      /* 101 24 MHz oscillator with separate divider */
+     CLK_NONE,      /* 110 not defined */
+     CLK_NONE,      /* 111 not defined */
+ };
+@@ -156,8 +156,14 @@
+ {
+     uint32_t clksrc = extract32(s->cr, GPT_CR_CLKSRC_SHIFT, 3);
+ 
+-    s->freq = imx_ccm_get_clock_frequency(s->ccm,
+-                                          s->clocks[clksrc]) / (1 + s->pr);
++    unsigned prescaler = 1 + (s->pr & 0xfff);
++    uint32_t input = imx_ccm_get_clock_frequency(s->ccm, s->clocks[clksrc]);
++
++    if (s->clocks == imx6ul_gpt_clocks && clksrc == 5) {
++        input = (s->cr & BIT(10)) ? input : 0;
++        prescaler *= 1 + extract32(s->pr, 12, 4);
++    }
++    s->freq = input / prescaler;
+ 
+     trace_imx_gpt_set_freq(clksrc, s->freq);
+ 
+@@ -403,7 +409,8 @@
+     switch (offset >> 2) {
+     case 0:
+         oldreg = s->cr;
+-        s->cr = value & ~0x7c14;
++        uint32_t reserved = s->clocks == imx6ul_gpt_clocks ? 0x7814 : 0x7c14;
++        s->cr = value & ~reserved;
+         if (s->cr & GPT_CR_SWR) { /* force reset */
+             /* handle the reset */
+             imx_gpt_soft_reset(DEVICE(s));
+@@ -430,7 +437,7 @@
+         break;
+ 
+     case 1: /* Prescaler */
+-        s->pr = value & 0xfff;
++        s->pr = value & (s->clocks == imx6ul_gpt_clocks ? 0xffff : 0xfff);
+         ptimer_transaction_begin(s->timer);
+         imx_gpt_set_freq(s);
+         ptimer_transaction_commit(s->timer);
+--- a/hw/ssi/meson.build
++++ b/hw/ssi/meson.build
+@@ -13,3 +13,5 @@
+ system_ss.add(when: 'CONFIG_IBEX', if_true: files('ibex_spi_host.c'))
+ system_ss.add(when: 'CONFIG_BCM2835_SPI', if_true: files('bcm2835_spi.c'))
+ system_ss.add(when: 'CONFIG_PNV_SPI', if_true: files('pnv_spi.c'))
++
++system_ss.add(when: 'CONFIG_FSL_IMX6UL', if_true: files('alientek-icm20608.c'))
+--- /dev/null
++++ b/hw/ssi/alientek-icm20608.c
+@@ -0,0 +1,132 @@
++/*
++ * TDK InvenSense ICM-20608-G SPI register and sample interface.
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "hw/ssi/ssi.h"
++#include "qemu/module.h"
++
++#define TYPE_ALPHA_MOTION "alientek-icm20608"
++OBJECT_DECLARE_SIMPLE_TYPE(AlphaMotion, ALPHA_MOTION)
++
++enum {
++    MOTION_SAMPLE = 0x3b,
++    MOTION_SAMPLE_END = 0x49,
++    MOTION_INT_ENABLE = 0x38,
++    MOTION_INT_STATUS = 0x3a,
++    MOTION_USER_CTRL = 0x6a,
++    MOTION_POWER = 0x6b,
++    MOTION_FIFO = 0x74,
++    MOTION_WHOAMI = 0x75,
++};
++
++struct AlphaMotion {
++    SSIPeripheral parent_obj;
++    uint8_t regs[128];
++    uint16_t sample[7];
++    uint16_t latched[7];
++    uint8_t pointer;
++    bool reading;
++    bool first_byte;
++};
++
++static void motion_reset(DeviceState *dev)
++{
++    AlphaMotion *s = ALPHA_MOTION(dev);
++    memset(s->regs, 0, sizeof(s->regs));
++    s->regs[MOTION_POWER] = 0x41;
++    s->regs[MOTION_WHOAMI] = 0xaf;
++    s->first_byte = true;
++}
++
++static int motion_select(SSIPeripheral *dev, bool level)
++{
++    AlphaMotion *s = ALPHA_MOTION(dev);
++    s->first_byte = true;
++    return 0;
++}
++
++static uint32_t motion_transfer(SSIPeripheral *dev, uint32_t value)
++{
++    AlphaMotion *s = ALPHA_MOTION(dev);
++    if (s->first_byte) {
++        s->reading = value & BIT(7);
++        s->pointer = value & 0x7f;
++        s->first_byte = false;
++        memcpy(s->latched, s->sample, sizeof(s->latched));
++        return 0;
++    }
++
++    unsigned reg = s->pointer;
++    if (reg != MOTION_FIFO) {
++        s->pointer = (reg + 1) & 0x7f;
++    }
++    if (s->reading) {
++        if (reg >= MOTION_SAMPLE && reg < MOTION_SAMPLE_END) {
++            unsigned offset = reg - MOTION_SAMPLE;
++            unsigned shift = (offset & 1) == 0 ? 8 : 0;
++            return (s->latched[offset / 2] >> shift) & 0xff;
++        }
++        if (reg == MOTION_INT_STATUS) {
++            return !(s->regs[MOTION_POWER] & BIT(6));
++        }
++        if (reg == MOTION_FIFO) {
++            return 0xff;
++        }
++        return s->regs[reg];
++    }
++
++    if (reg == MOTION_POWER && (value & BIT(7))) {
++        motion_reset(DEVICE(s));
++    } else if ((reg >= 0x13 && reg <= MOTION_INT_ENABLE) ||
++               (reg >= MOTION_USER_CTRL && reg <= 0x6c) ||
++               (reg >= 0x77 && reg <= 0x7e)) {
++        s->regs[reg] = value;
++    }
++    return 0;
++}
++
++static void motion_init(Object *obj)
++{
++    AlphaMotion *s = ALPHA_MOTION(obj);
++    const char *const names[] = {
++        "accel-x", "accel-y", "accel-z", "temperature",
++        "gyro-x", "gyro-y", "gyro-z",
++    };
++    s->sample[2] = 16384; /* Stationary, +1 g at the reset scale. */
++    for (unsigned i = 0; i < ARRAY_SIZE(names); i++) {
++        object_property_add_uint16_ptr(obj, names[i], &s->sample[i],
++                                       OBJ_PROP_FLAG_READWRITE);
++    }
++}
++
++static void motion_realize(SSIPeripheral *dev, Error **errp)
++{
++    motion_reset(DEVICE(dev));
++}
++
++static void motion_class_init(ObjectClass *klass, const void *data)
++{
++    SSIPeripheralClass *sc = SSI_PERIPHERAL_CLASS(klass);
++    sc->realize = motion_realize;
++    sc->cs_polarity = SSI_CS_LOW;
++    sc->transfer = motion_transfer;
++    sc->set_cs = motion_select;
++    device_class_set_legacy_reset(DEVICE_CLASS(klass), motion_reset);
++}
++
++static const TypeInfo motion_type = {
++    .name = TYPE_ALPHA_MOTION,
++    .parent = TYPE_SSI_PERIPHERAL,
++    .instance_size = sizeof(AlphaMotion),
++    .instance_init = motion_init,
++    .class_init = motion_class_init,
++};
++
++static void motion_register(void)
++{
++    type_register_static(&motion_type);
++}
++
++type_init(motion_register)

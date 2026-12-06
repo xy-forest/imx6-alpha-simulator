@@ -1,0 +1,581 @@
+--- a/hw/arm/Kconfig
++++ b/hw/arm/Kconfig
+@@ -698,12 +698,14 @@
+     select GPIO_IMX
+     select IMX6UL_ADC
+     select IMX6UL_LCDIF
++    select SSI_M25P80
+     select IMX_EPIT
+     select IMX_FEC
+     select IMX_GPCV2
+     select IMX_GPT
+     select IMX_I2C
+     select IMX_PWM
++    select IMX6UL_QSPI
+     select IMX_RNG
+     select IMX_SERIAL
+     select IMX_SPI
+--- a/hw/arm/fsl-imx6ul.c
++++ b/hw/arm/fsl-imx6ul.c
+@@ -127,6 +127,7 @@
+     object_initialize_child(obj, "snvs", &s->snvs, TYPE_IMX7_SNVS);
+ 
+     object_initialize_child(obj, "rngb", &s->rngb, TYPE_IMX_RNGC);
++    object_initialize_child(obj, "qspi", &s->qspi, TYPE_IMX6UL_QSPI);
+ 
+     for (i = 0; i < FSL_IMX6UL_NUM_PWMS; i++) {
+         snprintf(name, sizeof(name), "pwm%d", i + 1);
+@@ -315,8 +316,11 @@
+     /*
+      * QSPI
+      */
+-    create_unimplemented_device("a7mpcore-qspi", FSL_IMX6UL_QSPI_ADDR,
+-                                FSL_IMX6UL_QSPI_SIZE);
++    sysbus_realize(SYS_BUS_DEVICE(&s->qspi), &error_abort);
++    sysbus_mmio_map(SYS_BUS_DEVICE(&s->qspi), 0, FSL_IMX6UL_QSPI_ADDR);
++    sysbus_mmio_map(SYS_BUS_DEVICE(&s->qspi), 1, IMX6UL_QSPI_AHB_BASE);
++    sysbus_connect_irq(SYS_BUS_DEVICE(&s->qspi), 0,
++                       qdev_get_gpio_in(gic, FSL_IMX6UL_QSPI_IRQ));
+ 
+     /*
+      * CAAM
+--- a/hw/arm/mcimx6ul-evk.c
++++ b/hw/arm/mcimx6ul-evk.c
+@@ -532,6 +532,15 @@
+             qdev_connect_gpio_out_named(DEVICE(&s->ccm), "gpio-clock", port,
+                 qdev_get_gpio_in_named(DEVICE(&s->gpio[port]), "clock-enabled", 0));
+         }
++        DriveInfo *mtd = drive_get(IF_MTD, 0, 0);
++        DeviceState *flash = qdev_new("n25q256a");
++        if (mtd) {
++            qdev_prop_set_drive_err(flash, "drive", blk_by_legacy_dinfo(mtd),
++                                    &error_fatal);
++        }
++        ssi_realize_and_unref(flash, s->qspi.spi, &error_fatal);
++        qdev_connect_gpio_out_named(DEVICE(&s->qspi), SSI_GPIO_CS, 0,
++                                    qdev_get_gpio_in_named(flash, SSI_GPIO_CS, 0));
+         I2CSlave *light = i2c_slave_new("alientek-ap3216c", 0x1e);
+         I2CSlave *touch = i2c_slave_new("alientek-ft5426", 0x38);
+         pads = ALPHA_PADS(object_new(TYPE_ALPHA_PADS));
+--- a/hw/block/m25p80.c
++++ b/hw/block/m25p80.c
+@@ -50,6 +50,7 @@
+     EEPROM                 = BIT(2),
+     HAS_SR_TB              = BIT(3),
+     HAS_SR_BP3_BIT6        = BIT(4),
++    HAS_QOR_DTR            = BIT(5),
+ };
+ 
+ typedef struct FlashPartInfo {
+@@ -257,13 +258,13 @@
+     { INFO("n25q128a11",  0x20bb18,      0,  64 << 10, 256, ER_4K) },
+     { INFO("n25q128a13",  0x20ba18,      0,  64 << 10, 256, ER_4K) },
+     { INFO("n25q256a11",  0x20bb19,      0,  64 << 10, 512, ER_4K) },
+-    { INFO("n25q256a13",  0x20ba19,      0,  64 << 10, 512, ER_4K),
++    { INFO("n25q256a13",  0x20ba19,      0,  64 << 10, 512, ER_4K | HAS_QOR_DTR),
+       .sfdp_read = m25p80_sfdp_n25q256a },
+     { INFO("n25q512a11",  0x20bb20,      0,  64 << 10, 1024, ER_4K) },
+     { INFO("n25q512a13",  0x20ba20,      0,  64 << 10, 1024, ER_4K) },
+     { INFO("n25q128",     0x20ba18,      0,  64 << 10, 256, 0) },
+     { INFO("n25q256a",    0x20ba19,      0,  64 << 10, 512,
+-           ER_4K | HAS_SR_BP3_BIT6 | HAS_SR_TB),
++           ER_4K | HAS_SR_BP3_BIT6 | HAS_SR_TB | HAS_QOR_DTR),
+       .sfdp_read = m25p80_sfdp_n25q256a },
+    { INFO("n25q512a",    0x20ba20,      0,  64 << 10, 1024, ER_4K) },
+     { INFO("n25q512ax3",  0x20ba20,  0x1000,  64 << 10, 1024, ER_4K) },
+@@ -397,6 +398,7 @@
+     DOR4 = 0x3c,
+     QOR = 0x6b,
+     QOR4 = 0x6c,
++    QOR_DTR = 0x6d,
+     DIOR = 0xbb,
+     DIOR4 = 0xbc,
+     QIOR = 0xeb,
+@@ -779,6 +781,7 @@
+     case DOR4:
+     case QOR:
+     case QOR4:
++    case QOR_DTR:
+     case DIOR:
+     case DIOR4:
+     case QIOR:
+@@ -981,6 +984,14 @@
+     mode = numonyx_mode(s);
+     dummy_bits = extract32(s->volatile_cfg, 4, 4);
+ 
++    if (s->cmd_in_progress == QOR_DTR) {
++        /* Byte transport rounds up the dummy edges of the DTR address phase. */
++        if (dummy_bits == 0 || dummy_bits == 0xf) {
++            dummy_bits = 8;
++        }
++        return DIV_ROUND_UP(2 * dummy_bits, 8);
++    }
++
+     /*
+      * The default nubmer of dummy cycles is only related to the SPI
+      * protocol mode. For QSPI it is 10, otherwise it is 8.
+@@ -1282,6 +1293,14 @@
+                           "QIO mode\n", s->cmd_in_progress);
+         }
+         break;
++    case QOR_DTR:
++        if ((s->pi->flags & HAS_QOR_DTR) && numonyx_mode(s) == MODE_STD) {
++            decode_fast_read_cmd(s);
++        } else {
++            qemu_log_mask(LOG_GUEST_ERROR,
++                          "M25P80: Quad DTR read requires Micron extended SPI mode\n");
++        }
++        break;
+     case QOR:
+     case QOR4:
+         if (get_man(s) != MAN_NUMONYX || numonyx_mode(s) != MODE_DIO) {
+--- a/hw/ssi/Kconfig
++++ b/hw/ssi/Kconfig
+@@ -35,4 +35,8 @@
+ 
+ config IMX_SPI
+     bool
++
++config IMX6UL_QSPI
++    bool
+     select SSI
++    select SSI
+--- a/hw/ssi/meson.build
++++ b/hw/ssi/meson.build
+@@ -10,6 +10,7 @@
+ system_ss.add(when: 'CONFIG_XILINX_SPIPS', if_true: files('xilinx_spips.c'))
+ system_ss.add(when: 'CONFIG_XLNX_VERSAL', if_true: files('xlnx-versal-ospi.c'))
+ system_ss.add(when: 'CONFIG_IMX_SPI', if_true: files('imx_spi.c'))
++system_ss.add(when: 'CONFIG_IMX6UL_QSPI', if_true: files('imx6ul_qspi.c'))
+ system_ss.add(when: 'CONFIG_IBEX', if_true: files('ibex_spi_host.c'))
+ system_ss.add(when: 'CONFIG_BCM2835_SPI', if_true: files('bcm2835_spi.c'))
+ system_ss.add(when: 'CONFIG_PNV_SPI', if_true: files('pnv_spi.c'))
+--- a/include/hw/arm/fsl-imx6ul.h
++++ b/include/hw/arm/fsl-imx6ul.h
+@@ -34,6 +34,7 @@
+ #include "hw/i2c/imx_i2c.h"
+ #include "hw/sd/sdhci.h"
+ #include "hw/ssi/imx_spi.h"
++#include "hw/ssi/imx6ul_qspi.h"
+ #include "hw/net/imx_fec.h"
+ #include "hw/net/flexcan.h"
+ #include "hw/usb/chipidea.h"
+@@ -83,6 +84,7 @@
+     IMXGPCv2State      gpcv2;
+     IMXRNGCState       rngb;
+     IMXSPIState        spi[FSL_IMX6UL_NUM_ECSPIS];
++    IMX6ULQSPIState     qspi;
+     IMXI2CState        i2c[FSL_IMX6UL_NUM_I2CS];
+     IMXSerialState     uart[FSL_IMX6UL_NUM_UARTS];
+     IMXFECState        eth[FSL_IMX6UL_NUM_ETHS];
+@@ -137,7 +139,6 @@
+     FSL_IMX6UL_WDOG3_ADDR           = 0x021E4000,
+ 
+     FSL_IMX6UL_QSPI_ADDR            = 0x021E0000,
+-    FSL_IMX6UL_QSPI_SIZE            = 0x500,
+ 
+     FSL_IMX6UL_SYS_CNT_CTRL_ADDR    = 0x021DC000,
+     FSL_IMX6UL_SYS_CNT_CTRL_SIZE    = (16 * KiB),
+--- /dev/null
++++ b/hw/ssi/imx6ul_qspi.c
+@@ -0,0 +1,373 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++
++#include "qemu/osdep.h"
++#include "hw/ssi/imx6ul_qspi.h"
++#include "hw/core/irq.h"
++#include "migration/vmstate.h"
++#include "qemu/bswap.h"
++#include "qemu/log.h"
++#include "qemu/module.h"
++#include "qemu/units.h"
++
++enum {
++    MCR = 0x000,
++    IPCR = 0x008,
++    BFGENCR = 0x020,
++    SFAR = 0x100,
++    RBSR = 0x10c,
++    TBSR = 0x150,
++    TBDR = 0x154,
++    SR = 0x15c,
++    FR = 0x160,
++    RSER = 0x164,
++    SFA1AD = 0x180,
++    RBDR = 0x200,
++    LUTKEY = 0x300,
++    LCKCR = 0x304,
++    LUT = 0x310,
++};
++
++enum {
++    QSPI_STOP = 0,
++    QSPI_CMD = 1,
++    QSPI_ADDR = 2,
++    QSPI_DUMMY = 3,
++    QSPI_MODE = 4,
++    QSPI_MODE2 = 5,
++    QSPI_MODE4 = 6,
++    QSPI_READ = 7,
++    QSPI_WRITE = 8,
++    QSPI_JUMP_ON_CS = 9,
++    QSPI_ADDR_DDR = 10,
++    QSPI_MODE_DDR = 11,
++    QSPI_MODE2_DDR = 12,
++    QSPI_MODE4_DDR = 13,
++    QSPI_READ_DDR = 14,
++    QSPI_WRITE_DDR = 15,
++};
++
++#define MCR_DISABLED BIT(14)
++#define MCR_CLEAR_TX BIT(11)
++#define MCR_CLEAR_RX BIT(10)
++#define MCR_DDR BIT(7)
++#define MCR_AHB_RESET BIT(1)
++#define MCR_SERIAL_RESET BIT(0)
++#define FR_TRANSFER_FINISHED BIT(0)
++#define LUT_KEY 0x5af05af0
++
++static void imx6ul_qspi_update_irq(IMX6ULQSPIState *s)
++{
++    qemu_set_irq(s->irq, !!(s->regs[FR / 4] & s->regs[RSER / 4]));
++}
++
++static void imx6ul_qspi_send_address(IMX6ULQSPIState *s, uint32_t address,
++                                    unsigned bits)
++{
++    unsigned bytes = MIN(DIV_ROUND_UP(bits, 8), 4);
++    while (bytes) {
++        ssi_transfer(s->spi, (address >> (8 * --bytes)) & 0xff);
++    }
++}
++
++static unsigned imx6ul_qspi_transaction(IMX6ULQSPIState *s, unsigned sequence,
++                                        uint32_t address, uint8_t *rx,
++                                        unsigned length, bool from_ahb)
++{
++    unsigned received = 0;
++    bool ddr = s->regs[MCR / 4] & MCR_DDR;
++
++    qemu_irq_lower(s->chip_select);
++    for (unsigned i = 0; i < 8; i++) {
++        uint32_t pair = s->regs[LUT / 4 + sequence * 4 + i / 2];
++        uint16_t instruction = pair >> (16 * (i & 1));
++        unsigned command = instruction >> 10;
++        unsigned pads = 1u << ((instruction >> 8) & 3);
++        unsigned operand = instruction & 0xff;
++
++        switch (command) {
++        case QSPI_STOP:
++        case QSPI_JUMP_ON_CS:
++            goto done;
++        case QSPI_CMD:
++            ssi_transfer(s->spi, operand);
++            break;
++        case QSPI_ADDR_DDR:
++            ddr = true;
++            /* The SSI bus transmits whole bytes for either clock mode. */
++            QEMU_FALLTHROUGH;
++        case QSPI_ADDR:
++            imx6ul_qspi_send_address(s, address, operand);
++            break;
++        case QSPI_DUMMY: {
++            unsigned bytes = DIV_ROUND_UP(operand * pads * (ddr ? 2 : 1), 8);
++            while (bytes--) {
++                ssi_transfer(s->spi, 0);
++            }
++            break;
++        }
++        case QSPI_MODE:
++        case QSPI_MODE2:
++        case QSPI_MODE4:
++        case QSPI_MODE_DDR:
++        case QSPI_MODE2_DDR:
++        case QSPI_MODE4_DDR:
++            ssi_transfer(s->spi, operand);
++            break;
++        case QSPI_READ:
++        case QSPI_READ_DDR: {
++            unsigned count = from_ahb || length ? length : operand;
++            count = MIN(count, from_ahb ? sizeof(s->cache) : sizeof(s->rx));
++            while (received < count) {
++                rx[received++] = ssi_transfer(s->spi, 0);
++            }
++            break;
++        }
++        case QSPI_WRITE:
++        case QSPI_WRITE_DDR: {
++            unsigned count = MIN(length ? length : operand, s->tx_used);
++            for (unsigned j = 0; j < count; j++) {
++                ssi_transfer(s->spi, s->tx[j]);
++            }
++            s->tx_used -= count;
++            memmove(s->tx, s->tx + count, s->tx_used);
++            break;
++        }
++        default:
++            qemu_log_mask(LOG_UNIMP, "i.MX QuadSPI LUT instruction %#x\n",
++                          command);
++            goto done;
++        }
++    }
++
++done:
++    qemu_irq_raise(s->chip_select);
++    return received;
++}
++
++static bool imx6ul_qspi_flash_address(const IMX6ULQSPIState *s, uint32_t address)
++{
++    uint32_t end = s->regs[SFA1AD / 4];
++    return address >= IMX6UL_QSPI_AHB_BASE &&
++           (!end || address < end);
++}
++
++static uint64_t imx6ul_qspi_ahb_read(void *opaque, hwaddr offset, unsigned size)
++{
++    IMX6ULQSPIState *s = opaque;
++    uint32_t aligned = offset & ~(sizeof(s->cache) - 1);
++    uint64_t data = 0;
++
++    if ((s->regs[MCR / 4] & (MCR_DISABLED | MCR_AHB_RESET)) ||
++        !imx6ul_qspi_flash_address(s, IMX6UL_QSPI_AHB_BASE + offset)) {
++        return UINT64_MAX;
++    }
++
++    if (!s->cache_valid || s->cache_address != aligned) {
++        unsigned sequence = (s->regs[BFGENCR / 4] >> 12) & 0xf;
++        memset(s->cache, 0xff, sizeof(s->cache));
++        imx6ul_qspi_transaction(s, sequence, aligned, s->cache,
++                                 sizeof(s->cache), true);
++        s->cache_address = aligned;
++        s->cache_valid = true;
++    }
++
++    for (unsigned i = 0; i < size; i++) {
++        data |= (uint64_t)s->cache[offset - aligned + i] << (8 * i);
++    }
++    return data;
++}
++
++static uint64_t imx6ul_qspi_read(void *opaque, hwaddr offset, unsigned size)
++{
++    IMX6ULQSPIState *s = opaque;
++    if (offset >= sizeof(s->regs)) {
++        return 0;
++    }
++    if (offset >= RBDR && offset < RBDR + sizeof(s->rx)) {
++        return ldl_le_p(s->rx + offset - RBDR);
++    }
++
++    switch (offset) {
++    case RBSR:
++        return DIV_ROUND_UP(s->rx_used, 4) << 8;
++    case TBSR:
++        return DIV_ROUND_UP(s->tx_used, 4) << 8;
++    case SR:
++        return 0;
++    case LCKCR:
++        return s->lut_unlocked ? 2 : 1;
++    default:
++        return s->regs[offset / 4];
++    }
++}
++
++static void imx6ul_qspi_write(void *opaque, hwaddr offset, uint64_t value,
++                              unsigned size)
++{
++    IMX6ULQSPIState *s = opaque;
++
++    if (offset >= sizeof(s->regs)) {
++        return;
++    }
++    if (offset >= LUT) {
++        if (s->lut_unlocked) {
++            s->regs[offset / 4] = value;
++            s->cache_valid = false;
++        }
++        return;
++    }
++    if (offset >= RBDR && offset < RBDR + sizeof(s->rx)) {
++        return;
++    }
++    switch (offset) {
++    case MCR:
++        if (value & (MCR_CLEAR_RX | MCR_SERIAL_RESET)) {
++            s->rx_used = 0;
++            memset(s->rx, 0, sizeof(s->rx));
++        }
++        if (value & (MCR_CLEAR_TX | MCR_SERIAL_RESET)) {
++            s->tx_used = 0;
++        }
++        s->cache_valid = false;
++        s->regs[MCR / 4] = value & ~(MCR_CLEAR_RX | MCR_CLEAR_TX);
++        break;
++    case IPCR:
++        if (!(s->regs[MCR / 4] & (MCR_DISABLED | MCR_SERIAL_RESET))) {
++            unsigned sequence = (value >> 24) & 0xf;
++            uint32_t address = s->regs[SFAR / 4];
++            s->cache_valid = false;
++            if (imx6ul_qspi_flash_address(s, address)) {
++                s->rx_used = imx6ul_qspi_transaction(
++                    s, sequence, address - IMX6UL_QSPI_AHB_BASE,
++                    s->rx, value & 0xffff, false);
++            }
++            s->regs[FR / 4] |= FR_TRANSFER_FINISHED;
++            imx6ul_qspi_update_irq(s);
++        }
++        break;
++    case TBDR:
++        if (s->tx_used + 4 <= sizeof(s->tx)) {
++            stl_le_p(s->tx + s->tx_used, value);
++            s->tx_used += 4;
++        }
++        break;
++    case FR:
++        s->regs[FR / 4] &= ~value;
++        imx6ul_qspi_update_irq(s);
++        break;
++    case RSER:
++        s->regs[RSER / 4] = value;
++        imx6ul_qspi_update_irq(s);
++        break;
++    case LCKCR:
++        if (s->regs[LUTKEY / 4] == LUT_KEY && (value == 1 || value == 2)) {
++            s->lut_unlocked = value == 2;
++        }
++        s->regs[LUTKEY / 4] = 0;
++        break;
++    case BFGENCR:
++    case SFA1AD:
++        s->cache_valid = false;
++        /* fall through */
++    default:
++        s->regs[offset / 4] = value;
++        break;
++    }
++}
++
++static const MemoryRegionOps imx6ul_qspi_ops = {
++    .read = imx6ul_qspi_read,
++    .write = imx6ul_qspi_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = { .min_access_size = 4, .max_access_size = 4 },
++    .impl = { .min_access_size = 4, .max_access_size = 4 },
++};
++
++static void imx6ul_qspi_ahb_write(void *opaque, hwaddr offset, uint64_t value,
++                                   unsigned size)
++{
++    /* The AHB window is read-only. Erase and page program use an IP sequence. */
++}
++
++static const MemoryRegionOps imx6ul_qspi_ahb_ops = {
++    .read = imx6ul_qspi_ahb_read,
++    .write = imx6ul_qspi_ahb_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = { .min_access_size = 1, .max_access_size = 8 },
++    .impl = { .min_access_size = 1, .max_access_size = 8 },
++};
++
++static void imx6ul_qspi_reset(DeviceState *dev)
++{
++    IMX6ULQSPIState *s = IMX6UL_QSPI(dev);
++    memset(s->regs, 0, sizeof(s->regs));
++    memset(s->rx, 0, sizeof(s->rx));
++    s->tx_used = s->rx_used = 0;
++    s->cache_valid = s->lut_unlocked = false;
++    s->regs[MCR / 4] = MCR_DISABLED;
++    qemu_irq_raise(s->chip_select);
++    imx6ul_qspi_update_irq(s);
++}
++
++static void imx6ul_qspi_init(Object *obj)
++{
++    IMX6ULQSPIState *s = IMX6UL_QSPI(obj);
++    memory_region_init_io(&s->mmio, obj, &imx6ul_qspi_ops, s,
++                          TYPE_IMX6UL_QSPI, 16 * KiB);
++    memory_region_init_io(&s->ahb, obj, &imx6ul_qspi_ahb_ops, s,
++                          TYPE_IMX6UL_QSPI ".ahb", 256 * MiB);
++    sysbus_init_mmio(SYS_BUS_DEVICE(s), &s->mmio);
++    sysbus_init_mmio(SYS_BUS_DEVICE(s), &s->ahb);
++    sysbus_init_irq(SYS_BUS_DEVICE(s), &s->irq);
++    qdev_init_gpio_out_named(DEVICE(s), &s->chip_select, SSI_GPIO_CS, 1);
++    s->spi = ssi_create_bus(DEVICE(s), "spi");
++}
++
++static int imx6ul_qspi_post_load(void *opaque, int version)
++{
++    IMX6ULQSPIState *s = opaque;
++    if (s->tx_used > sizeof(s->tx) || s->rx_used > sizeof(s->rx)) {
++        return -EINVAL;
++    }
++    s->cache_valid = false;
++    imx6ul_qspi_update_irq(s);
++    return 0;
++}
++
++static const VMStateDescription vmstate_imx6ul_qspi = {
++    .name = TYPE_IMX6UL_QSPI,
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .post_load = imx6ul_qspi_post_load,
++    .fields = (const VMStateField[]) {
++        VMSTATE_UINT32_ARRAY(regs, IMX6ULQSPIState, 0x410 / 4),
++        VMSTATE_UINT8_ARRAY(rx, IMX6ULQSPIState, 128),
++        VMSTATE_UINT8_ARRAY(tx, IMX6ULQSPIState, 512),
++        VMSTATE_UINT16(rx_used, IMX6ULQSPIState),
++        VMSTATE_UINT16(tx_used, IMX6ULQSPIState),
++        VMSTATE_BOOL(lut_unlocked, IMX6ULQSPIState),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
++static void imx6ul_qspi_class_init(ObjectClass *oc, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(oc);
++    dc->vmsd = &vmstate_imx6ul_qspi;
++    device_class_set_legacy_reset(dc, imx6ul_qspi_reset);
++}
++
++static const TypeInfo imx6ul_qspi_type = {
++    .name = TYPE_IMX6UL_QSPI,
++    .parent = TYPE_SYS_BUS_DEVICE,
++    .instance_size = sizeof(IMX6ULQSPIState),
++    .instance_init = imx6ul_qspi_init,
++    .class_init = imx6ul_qspi_class_init,
++};
++
++static void imx6ul_qspi_register_types(void)
++{
++    type_register_static(&imx6ul_qspi_type);
++}
++
++type_init(imx6ul_qspi_register_types);
+--- /dev/null
++++ b/include/hw/ssi/imx6ul_qspi.h
+@@ -0,0 +1,24 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++#ifndef HW_SSI_IMX6UL_QSPI_H
++#define HW_SSI_IMX6UL_QSPI_H
++
++#include "hw/core/sysbus.h"
++#include "hw/ssi/ssi.h"
++
++#define TYPE_IMX6UL_QSPI "imx6ul-qspi"
++#define IMX6UL_QSPI_AHB_BASE 0x60000000
++OBJECT_DECLARE_SIMPLE_TYPE(IMX6ULQSPIState, IMX6UL_QSPI)
++
++struct IMX6ULQSPIState {
++    SysBusDevice parent_obj;
++    MemoryRegion mmio, ahb;
++    SSIBus *spi;
++    qemu_irq irq, chip_select;
++    uint32_t regs[0x410 / 4];
++    uint8_t rx[128], tx[512], cache[256];
++    uint16_t rx_used, tx_used;
++    uint32_t cache_address;
++    bool cache_valid, lut_unlocked;
++};
++
++#endif

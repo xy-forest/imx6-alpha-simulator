@@ -1,0 +1,15 @@
+#!/bin/sh
+# Launch ARM Qt applications with the ALPHA framebuffer and touch controller.
+export QT_QPA_PLATFORM=${QT_QPA_PLATFORM:-linuxfb:fb=/dev/fb0}
+export QT_PLUGIN_PATH=${QT_PLUGIN_PATH:-/usr/lib/arm-linux-gnueabihf/qt5/plugins}
+export QT_QPA_FB_NO_LIBINPUT=${QT_QPA_FB_NO_LIBINPUT:-1}
+if [ -z "${QT_QPA_EVDEV_TOUCHSCREEN_PARAMETERS:-}" ]; then
+    for sys_name in /sys/class/input/event*/device/name; do
+        [ -r "$sys_name" ] || continue
+        [ "$(cat "$sys_name")" = EP0110M09 ] || continue
+        sys_event=${sys_name%/device/name}
+        export QT_QPA_EVDEV_TOUCHSCREEN_PARAMETERS=/dev/input/${sys_event##*/}
+        break
+    done
+fi
+exec "$@"

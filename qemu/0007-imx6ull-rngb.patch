@@ -1,0 +1,67 @@
+--- a/hw/arm/Kconfig
++++ b/hw/arm/Kconfig
+@@ -701,6 +701,7 @@
+     select IMX_GPCV2
+     select IMX_GPT
+     select IMX_I2C
++    select IMX_RNG
+     select IMX_SERIAL
+     select IMX_SPI
+     select IMX_USBPHY
+--- a/hw/arm/fsl-imx6ul.c
++++ b/hw/arm/fsl-imx6ul.c
+@@ -126,6 +126,8 @@
+      */
+     object_initialize_child(obj, "snvs", &s->snvs, TYPE_IMX7_SNVS);
+ 
++    object_initialize_child(obj, "rngb", &s->rngb, TYPE_IMX_RNGC);
++
+     /*
+      * GPIOs
+      */
+@@ -636,6 +638,11 @@
+     sysbus_realize(SYS_BUS_DEVICE(&s->snvs), &error_abort);
+     sysbus_mmio_map(SYS_BUS_DEVICE(&s->snvs), 0, FSL_IMX6UL_SNVS_HP_ADDR);
+ 
++    sysbus_realize(SYS_BUS_DEVICE(&s->rngb), &error_abort);
++    sysbus_mmio_map(SYS_BUS_DEVICE(&s->rngb), 0, FSL_IMX6UL_RNGB_ADDR);
++    sysbus_connect_irq(SYS_BUS_DEVICE(&s->rngb), 0,
++                       qdev_get_gpio_in(gic, FSL_IMX6UL_RNGB_IRQ));
++
+     /*
+      * Watchdogs
+      */
+--- a/include/hw/arm/fsl-imx6ul.h
++++ b/include/hw/arm/fsl-imx6ul.h
+@@ -23,6 +23,7 @@
+ #include "hw/misc/imx6_src.h"
+ #include "hw/misc/imx7_snvs.h"
+ #include "hw/intc/imx_gpcv2.h"
++#include "hw/misc/imx_rngc.h"
+ #include "hw/watchdog/wdt_imx2.h"
+ #include "hw/gpio/imx_gpio.h"
+ #include "hw/char/imx_serial.h"
+@@ -76,6 +77,7 @@
+     IMX6SRCState       src;
+     IMX7SNVSState      snvs;
+     IMXGPCv2State      gpcv2;
++    IMXRNGCState       rngb;
+     IMXSPIState        spi[FSL_IMX6UL_NUM_ECSPIS];
+     IMXI2CState        i2c[FSL_IMX6UL_NUM_I2CS];
+     IMXSerialState     uart[FSL_IMX6UL_NUM_UARTS];
+@@ -154,6 +156,7 @@
+     FSL_IMX6UL_CSU_ADDR             = 0x021C0000,
+     FSL_IMX6UL_CSU_SIZE             = (16 * KiB),
+ 
++    FSL_IMX6UL_RNGB_ADDR            = 0x02284000,
+     FSL_IMX6UL_OCOTP_CTRL_ADDR      = 0x021BC000,
+     FSL_IMX6UL_OCOTP_CTRL_SIZE      = (4 * KiB),
+ 
+@@ -417,6 +420,7 @@
+     FSL_IMX6UL_CCM1_IRQ     = 87,
+     FSL_IMX6UL_CCM2_IRQ     = 88,
+ 
++    FSL_IMX6UL_RNGB_IRQ     = 6,
+     FSL_IMX6UL_GPC_IRQ      = 89,
+ 
+     FSL_IMX6UL_SRC_IRQ      = 91,

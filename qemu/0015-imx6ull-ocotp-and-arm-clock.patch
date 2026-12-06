@@ -1,0 +1,531 @@
+--- a/hw/arm/Kconfig
++++ b/hw/arm/Kconfig
+@@ -707,6 +707,7 @@
+     select IMX_PWM
+     select IMX6UL_QSPI
+     select IMX_RNG
++    select IMX6UL_OCOTP
+     select IMX_SERIAL
+     select IMX_SPI
+     select IMX_USBPHY
+--- a/hw/arm/fsl-imx6ul.c
++++ b/hw/arm/fsl-imx6ul.c
+@@ -127,6 +127,7 @@
+     object_initialize_child(obj, "snvs", &s->snvs, TYPE_IMX7_SNVS);
+ 
+     object_initialize_child(obj, "rngb", &s->rngb, TYPE_IMX_RNGC);
++    object_initialize_child(obj, "ocotp", &s->ocotp, TYPE_IMX6UL_OCOTP);
+     object_initialize_child(obj, "qspi", &s->qspi, TYPE_IMX6UL_QSPI);
+ 
+     for (i = 0; i < FSL_IMX6UL_NUM_PWMS; i++) {
+@@ -310,8 +311,8 @@
+     /*
+      * OCOTP
+      */
+-    create_unimplemented_device("a7mpcore-ocotp", FSL_IMX6UL_OCOTP_CTRL_ADDR,
+-                                FSL_IMX6UL_OCOTP_CTRL_SIZE);
++    sysbus_realize(SYS_BUS_DEVICE(&s->ocotp), &error_abort);
++    sysbus_mmio_map(SYS_BUS_DEVICE(&s->ocotp), 0, FSL_IMX6UL_OCOTP_CTRL_ADDR);
+ 
+     /*
+      * QSPI
+--- a/include/hw/arm/fsl-imx6ul.h
++++ b/include/hw/arm/fsl-imx6ul.h
+@@ -24,6 +24,7 @@
+ #include "hw/misc/imx7_snvs.h"
+ #include "hw/intc/imx_gpcv2.h"
+ #include "hw/misc/imx_rngc.h"
++#include "hw/nvram/imx6ul_ocotp.h"
+ #include "hw/watchdog/wdt_imx2.h"
+ #include "hw/gpio/imx_gpio.h"
+ #include "hw/char/imx_serial.h"
+@@ -83,6 +84,7 @@
+     IMX7SNVSState      snvs;
+     IMXGPCv2State      gpcv2;
+     IMXRNGCState       rngb;
++    IMX6ULOCOTPState   ocotp;
+     IMXSPIState        spi[FSL_IMX6UL_NUM_ECSPIS];
+     IMX6ULQSPIState     qspi;
+     IMXI2CState        i2c[FSL_IMX6UL_NUM_I2CS];
+--- a/hw/nvram/Kconfig
++++ b/hw/nvram/Kconfig
+@@ -34,3 +34,6 @@
+ config XLNX_BBRAM
+     bool
+     select XLNX_EFUSE_CRC
++
++config IMX6UL_OCOTP
++    bool
+--- a/hw/nvram/meson.build
++++ b/hw/nvram/meson.build
+@@ -23,3 +23,5 @@
+ system_ss.add(when: 'CONFIG_ASPEED_SOC', if_true: files(
+   'aspeed_otp.c',
+   ))
++
++system_ss.add(when: 'CONFIG_IMX6UL_OCOTP', if_true: files('imx6ul_ocotp.c'))
+--- /dev/null
++++ b/hw/nvram/imx6ul_ocotp.c
+@@ -0,0 +1,315 @@
++/*
++ * i.MX 6ULL On-Chip OTP Controller
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "hw/nvram/imx6ul_ocotp.h"
++#include "migration/vmstate.h"
++#include "qemu/bitops.h"
++#include "qemu/host-utils.h"
++#include "qemu/module.h"
++
++#define OCOTP_CTRL         0x000
++#define OCOTP_CTRL_SET     0x004
++#define OCOTP_CTRL_CLR     0x008
++#define OCOTP_CTRL_TOG     0x00c
++#define OCOTP_TIMING       0x010
++#define OCOTP_DATA         0x020
++#define OCOTP_READ_CTRL    0x030
++#define OCOTP_READ_DATA    0x040
++#define OCOTP_SCS          0x060
++#define OCOTP_SCS_SET      0x064
++#define OCOTP_SCS_CLR      0x068
++#define OCOTP_SCS_TOG      0x06c
++#define OCOTP_VERSION      0x090
++#define OCOTP_TIMING2      0x100
++#define OCOTP_SHADOW       0x400
++#define OCOTP_SHADOW_GAP   0x700
++#define OCOTP_SHADOW_BANK6 0x800
++
++#define CTRL_ADDR         0x3f
++#define CTRL_BUSY         BIT(8)
++#define CTRL_ERROR        BIT(9)
++#define CTRL_RELOAD       BIT(10)
++#define CTRL_UNLOCK       0xffff0000u
++#define UNLOCK_KEY        0x3e770000u
++
++/* Operations latch the selected row while BUSY is asserted. */
++enum {
++    OCOTP_IDLE,
++    OCOTP_SENSING,
++    OCOTP_PROGRAMMING,
++    OCOTP_RELOADING,
++};
++
++static int ocotp_shadow_index(hwaddr offset)
++{
++    if (offset < OCOTP_SHADOW || (offset & 0xf) ||
++        (offset >= OCOTP_SHADOW_GAP && offset < OCOTP_SHADOW_BANK6)) {
++        return -1;
++    }
++    if (offset >= OCOTP_SHADOW_BANK6) {
++        offset -= OCOTP_SHADOW_BANK6 - OCOTP_SHADOW_GAP;
++    }
++    offset = (offset - OCOTP_SHADOW) >> 4;
++    return offset < IMX6UL_OCOTP_WORDS ? (int)offset : -1;
++}
++
++static bool ocotp_write_locked(IMX6ULOCOTPState *s, unsigned int row,
++                               bool shadow)
++{
++    unsigned int bit;
++
++    switch (row) {
++    case 1 ... 4:
++        bit = 0;  /* TESTER */
++        break;
++    case 5 ... 7:
++        bit = 2;  /* BOOT_CFG */
++        break;
++    case 8 ... 12:
++        bit = 4;  /* MEM_TRIM */
++        break;
++    case 13 ... 15:
++        bit = 18; /* ANALOG */
++        break;
++    case 34 ... 36:
++        bit = 8;  /* MAC_ADDR */
++        break;
++    case 38:
++        bit = 10; /* GP1 */
++        break;
++    case 39:
++        bit = 12; /* GP2 */
++        break;
++    default:
++        return false;
++    }
++    return s->shadow[0] & BIT(bit + shadow);
++}
++
++static bool ocotp_is_private(unsigned int row)
++{
++    /* OTPMK is consumed inside the SoC and cannot be read through the PIO. */
++    return row >= 16 && row <= 23;
++}
++
++static void ocotp_complete(void *opaque)
++{
++    IMX6ULOCOTPState *s = opaque;
++    unsigned int row = s->ctrl & CTRL_ADDR;
++
++    switch (s->pending) {
++    case OCOTP_SENSING:
++        s->read_data = s->fuses[row];
++        break;
++    case OCOTP_PROGRAMMING:
++        s->fuses[row] |= s->write_data;
++        s->ctrl &= ~CTRL_UNLOCK;
++        break;
++    case OCOTP_RELOADING:
++        memcpy(s->shadow, s->fuses, sizeof(s->shadow));
++        s->ctrl &= ~CTRL_RELOAD;
++        break;
++    }
++    s->pending = OCOTP_IDLE;
++    s->ctrl &= ~CTRL_BUSY;
++}
++
++static void ocotp_start(IMX6ULOCOTPState *s, uint8_t operation, int usec)
++{
++    s->pending = operation;
++    s->ctrl |= CTRL_BUSY;
++    timer_mod(s->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
++              usec * SCALE_US);
++}
++
++static uint64_t ocotp_read(void *opaque, hwaddr offset, unsigned int size)
++{
++    IMX6ULOCOTPState *s = opaque;
++    int row = ocotp_shadow_index(offset);
++
++    if (row >= 0) {
++        return ocotp_is_private(row) ? 0 : s->shadow[row];
++    }
++    switch (offset) {
++    case OCOTP_CTRL ... OCOTP_CTRL_TOG:
++        return s->ctrl;
++    case OCOTP_TIMING:
++        return s->timing;
++    case OCOTP_TIMING2:
++        return s->timing2;
++    case OCOTP_DATA:
++        return s->write_data;
++    case OCOTP_READ_CTRL:
++        return s->pending == OCOTP_SENSING;
++    case OCOTP_READ_DATA:
++        return s->read_data;
++    case OCOTP_SCS ... OCOTP_SCS_TOG:
++        return s->scs;
++    case OCOTP_VERSION:
++        return 0x03000000;
++    default:
++        return 0;
++    }
++}
++
++static uint32_t ocotp_alias(hwaddr offset, uint32_t old, uint32_t value)
++{
++    switch (offset & 0xc) {
++    case 4:
++        return old | value;
++    case 8:
++        return old & ~value;
++    case 12:
++        return old ^ value;
++    default:
++        return value;
++    }
++}
++
++static void ocotp_write(void *opaque, hwaddr offset, uint64_t value,
++                        unsigned int size)
++{
++    IMX6ULOCOTPState *s = opaque;
++    int row = ocotp_shadow_index(offset);
++
++    if (row >= 0) {
++        if (s->pending == OCOTP_RELOADING || row == 0 ||
++            ocotp_is_private(row) || ocotp_write_locked(s, row, true)) {
++            s->ctrl |= CTRL_ERROR;
++        } else {
++            s->shadow[row] = value;
++        }
++        return;
++    }
++    row = s->ctrl & CTRL_ADDR;
++    switch (offset) {
++    case OCOTP_CTRL ... OCOTP_CTRL_TOG:
++        if (offset == OCOTP_CTRL_CLR && (value & CTRL_ERROR)) {
++            s->ctrl &= ~CTRL_ERROR;
++        }
++        if (!(s->ctrl & CTRL_BUSY)) {
++            uint32_t control = ocotp_alias(offset, s->ctrl, value);
++
++            s->ctrl = (s->ctrl & CTRL_ERROR) |
++                      (control & (CTRL_ADDR | CTRL_UNLOCK));
++            if ((control & CTRL_RELOAD) && !(s->ctrl & CTRL_ERROR)) {
++                s->ctrl |= CTRL_RELOAD;
++                ocotp_start(s, OCOTP_RELOADING, 2);
++            }
++        }
++        break;
++    case OCOTP_TIMING:
++        s->timing = value & 0x0fffffff;
++        break;
++    case OCOTP_TIMING2:
++        s->timing2 = value;
++        break;
++    case OCOTP_DATA:
++        if ((s->ctrl & (CTRL_BUSY | CTRL_ERROR | CTRL_UNLOCK)) == UNLOCK_KEY) {
++            if (ocotp_is_private(row) || ocotp_write_locked(s, row, false)) {
++                s->ctrl |= CTRL_ERROR;
++                break;
++            }
++            s->write_data = value;
++            ocotp_start(s, OCOTP_PROGRAMMING, 10 * MAX(1, ctpop32(value)));
++        }
++        break;
++    case OCOTP_READ_CTRL:
++        if ((value & 1) && !(s->ctrl & (CTRL_BUSY | CTRL_ERROR))) {
++            if (ocotp_is_private(row)) {
++                s->ctrl |= CTRL_ERROR;
++                s->read_data = 0;
++            } else {
++                ocotp_start(s, OCOTP_SENSING, 1);
++            }
++        }
++        break;
++    case OCOTP_SCS ... OCOTP_SCS_TOG:
++        s->scs = ocotp_alias(offset, s->scs, value) & 1;
++        break;
++    }
++}
++
++static const MemoryRegionOps ocotp_ops = {
++    .read = ocotp_read,
++    .write = ocotp_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = { .min_access_size = 4, .max_access_size = 4 },
++};
++
++static void ocotp_reset(DeviceState *dev)
++{
++    IMX6ULOCOTPState *s = IMX6UL_OCOTP(dev);
++
++    timer_del(s->timer);
++    s->pending = OCOTP_IDLE;
++    s->ctrl = 0;
++    s->timing = 0x02c64116;
++    s->timing2 = 0x01c10042;
++    s->write_data = 0;
++    s->read_data = 0;
++    s->scs = 0;
++    memcpy(s->shadow, s->fuses, sizeof(s->shadow));
++}
++
++static const VMStateDescription vmstate_ocotp = {
++    .name = TYPE_IMX6UL_OCOTP,
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .fields = (const VMStateField[]) {
++        VMSTATE_UINT32_ARRAY(fuses, IMX6ULOCOTPState, IMX6UL_OCOTP_WORDS),
++        VMSTATE_UINT32_ARRAY(shadow, IMX6ULOCOTPState, IMX6UL_OCOTP_WORDS),
++        VMSTATE_UINT32(ctrl, IMX6ULOCOTPState),
++        VMSTATE_UINT32(timing, IMX6ULOCOTPState),
++        VMSTATE_UINT32(timing2, IMX6ULOCOTPState),
++        VMSTATE_UINT32(write_data, IMX6ULOCOTPState),
++        VMSTATE_UINT32(read_data, IMX6ULOCOTPState),
++        VMSTATE_UINT32(scs, IMX6ULOCOTPState),
++        VMSTATE_UINT8(pending, IMX6ULOCOTPState),
++        VMSTATE_TIMER_PTR(timer, IMX6ULOCOTPState),
++        VMSTATE_END_OF_LIST()
++    },
++};
++
++static void ocotp_init(Object *obj)
++{
++    IMX6ULOCOTPState *s = IMX6UL_OCOTP(obj);
++
++    s->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, ocotp_complete, s);
++    memory_region_init_io(&s->iomem, obj, &ocotp_ops, s, TYPE_IMX6UL_OCOTP, 0x1000);
++    sysbus_init_mmio(SYS_BUS_DEVICE(s), &s->iomem);
++}
++
++static void ocotp_finalize(Object *obj)
++{
++    IMX6ULOCOTPState *s = IMX6UL_OCOTP(obj);
++    timer_free(s->timer);
++}
++
++static void ocotp_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++
++    device_class_set_legacy_reset(dc, ocotp_reset);
++    dc->vmsd = &vmstate_ocotp;
++}
++
++static const TypeInfo ocotp_type = {
++    .name = TYPE_IMX6UL_OCOTP,
++    .parent = TYPE_SYS_BUS_DEVICE,
++    .instance_size = sizeof(IMX6ULOCOTPState),
++    .instance_init = ocotp_init,
++    .instance_finalize = ocotp_finalize,
++    .class_init = ocotp_class_init,
++};
++
++static void ocotp_register_types(void)
++{
++    type_register_static(&ocotp_type);
++}
++
++type_init(ocotp_register_types)
+--- /dev/null
++++ b/include/hw/nvram/imx6ul_ocotp.h
+@@ -0,0 +1,29 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++#ifndef HW_IMX6UL_OCOTP_H
++#define HW_IMX6UL_OCOTP_H
++
++#include "hw/core/sysbus.h"
++#include "qom/object.h"
++#include "qemu/timer.h"
++
++#define TYPE_IMX6UL_OCOTP "imx6ul-ocotp"
++OBJECT_DECLARE_SIMPLE_TYPE(IMX6ULOCOTPState, IMX6UL_OCOTP)
++
++#define IMX6UL_OCOTP_WORDS 64
++
++struct IMX6ULOCOTPState {
++    SysBusDevice parent_obj;
++    MemoryRegion iomem;
++    QEMUTimer *timer;
++    uint32_t fuses[IMX6UL_OCOTP_WORDS];
++    uint32_t shadow[IMX6UL_OCOTP_WORDS];
++    uint32_t ctrl;
++    uint32_t timing;
++    uint32_t timing2;
++    uint32_t write_data;
++    uint32_t read_data;
++    uint32_t scs;
++    uint8_t pending;
++};
++
++#endif
+--- a/hw/misc/imx6ul_ccm.c
++++ b/hw/misc/imx6ul_ccm.c
+@@ -650,8 +650,7 @@
+     s->analog[USB_ANALOG_USB2_MISC] = 0x00000002;
+     s->analog[USB_ANALOG_DIGPROG] = s->digprog ? s->digprog : 0x00640000;
+ 
+-    /* all PLLs need to be locked */
+-    s->analog[CCM_ANALOG_PLL_ARM]   |= CCM_ANALOG_PLL_LOCK;
++    /* The ARM PLL starts powered down; model its lock on writes below. */
+     s->analog[CCM_ANALOG_PLL_USB1]  |= CCM_ANALOG_PLL_LOCK;
+     s->analog[CCM_ANALOG_PLL_USB2]  |= CCM_ANALOG_PLL_LOCK;
+     s->analog[CCM_ANALOG_PLL_SYS]   |= CCM_ANALOG_PLL_LOCK;
+@@ -891,6 +890,14 @@
+                            (value & ~analog_mask[index]);
+         break;
+     }
++
++    if (index <= CCM_ANALOG_PLL_ARM_TOG) {
++        if (s->analog[CCM_ANALOG_PLL_ARM] & BIT(12)) {
++            s->analog[CCM_ANALOG_PLL_ARM] &= ~BIT(31);
++        } else {
++            s->analog[CCM_ANALOG_PLL_ARM] |= BIT(31);
++        }
++    }
+ }
+ 
+ static const struct MemoryRegionOps imx6ul_ccm_ops = {
+--- a/hw/arm/mcimx6ul-evk.c
++++ b/hw/arm/mcimx6ul-evk.c
+@@ -367,8 +367,27 @@
+ {
+     word = cpu_to_le32(word);
+     g_array_append_val(code, word);
++}
++
++static void alpha_boot_store(GArray *code, uint32_t addr, uint32_t value)
++{
++    alpha_boot_word(code, 0xe59f0008); /* ldr r0, [pc, #8] */
++    alpha_boot_word(code, 0xe59f1008); /* ldr r1, [pc, #8] */
++    alpha_boot_word(code, 0xe5801000); /* str r1, [r0] */
++    alpha_boot_word(code, 0xea000001); /* b to next operation */
++    alpha_boot_word(code, addr);
++    alpha_boot_word(code, value);
+ }
+ 
++static void alpha_boot_arm_clock(GArray *code)
++{
++    const uint32_t pll_arm = FSL_IMX6UL_CCM_ADDR + 0x4000;
++
++    /* 24 MHz * 66 / 2 = 792 MHz, divided by two for the boot clock. */
++    alpha_boot_store(code, FSL_IMX6UL_CCM_ADDR + 0x10, 1); /* CACRR */
++    alpha_boot_store(code, pll_arm, BIT(13) | 66);         /* PLL_ARM */
++}
++
+ static bool alpha_boot_dcd(GArray *code, const uint8_t *dcd, unsigned length,
+                            Error **errp)
+ {
+@@ -393,12 +412,8 @@
+             return false;
+         }
+         for (unsigned p = off + IMX6_DCD_HEADER_BYTES; p < off + bytes; p += 8) {
+-            alpha_boot_word(code, 0xe59f0008); /* ldr r0, [pc, #8] */
+-            alpha_boot_word(code, 0xe59f1008); /* ldr r1, [pc, #8] */
+-            alpha_boot_word(code, 0xe5801000); /* str r1, [r0] */
+-            alpha_boot_word(code, 0xea000001); /* b to next operation */
+-            alpha_boot_word(code, ldl_be_p(dcd + p));
+-            alpha_boot_word(code, ldl_be_p(dcd + p + 4));
++            alpha_boot_store(code, ldl_be_p(dcd + p),
++                             ldl_be_p(dcd + p + 4));
+         }
+         off += bytes;
+     }
+@@ -478,6 +493,7 @@
+         return false;
+     }
+ 
++    alpha_boot_arm_clock(code);
+     if (dcd) {
+         if (dcd < self || (uint64_t)dcd + sizeof(dcd_header) > end) {
+             error_setg(errp, "Invalid i.MX6 DCD pointer");
+@@ -543,7 +559,8 @@
+      * selects the LCDIF1 pre-mux before handing off to Linux. Do the same
+      * for direct kernel boot so legacy Linux can register the clock mux.
+      */
+-    uint32_t code[] = {
++    g_autoptr(GArray) code = g_array_new(false, false, sizeof(uint32_t));
++    static const uint32_t lcd_clock[] = {
+         0xe59f000c, /* ldr r0, [pc, #12] */
+         0xe5901000, /* ldr r1, [r0] */
+         0xe3c11c0e, /* bic r1, r1, #0xe00 */
+@@ -552,11 +569,12 @@
+         FSL_IMX6UL_CCM_ADDR + 0x38, /* CCM_CSCDR2 */
+     };
+ 
+-    for (size_t i = 0; i < ARRAY_SIZE(code); i++) {
+-        code[i] = cpu_to_le32(code[i]);
++    alpha_boot_arm_clock(code);
++    for (size_t i = 0; i < ARRAY_SIZE(lcd_clock); i++) {
++        alpha_boot_word(code, lcd_clock[i]);
+     }
+-    rom_add_blob_fixed("alpha.linux.setup", code, sizeof(code),
+-                       info->board_setup_addr);
++    rom_add_blob_fixed("alpha.linux.setup", code->data,
++                       code->len * sizeof(uint32_t), info->board_setup_addr);
+ }
+ 
+ static void imx6ul_board_init(MachineState *machine, AlphaMachineState *alpha)
+@@ -598,6 +616,7 @@
+         s->src.sbmr2 = 0x02000000;
+     }
+     if (alpha) {
++        s->ocotp.fuses[4] = 2 << 16; /* CFG3 speed grade: 792 MHz */
+         s->ccm.digprog = 0x00650000;
+         for (unsigned i = 0; i < FSL_IMX6UL_NUM_CANS; i++) {
+             s->canbus[i] = alpha->canbus[i];

@@ -1,0 +1,349 @@
+--- a/hw/adc/Kconfig
++++ b/hw/adc/Kconfig
+@@ -1,2 +1,5 @@
+ config STM32F2XX_ADC
+     bool
++
++config IMX6UL_ADC
++    bool
+--- a/hw/adc/meson.build
++++ b/hw/adc/meson.build
+@@ -1,4 +1,5 @@
+ system_ss.add(when: 'CONFIG_STM32F2XX_ADC', if_true: files('stm32f2xx_adc.c'))
++system_ss.add(when: 'CONFIG_IMX6UL_ADC', if_true: files('imx6ul_adc.c'))
+ system_ss.add(when: 'CONFIG_ASPEED_SOC', if_true: files('aspeed_adc.c'))
+ system_ss.add(when: 'CONFIG_NPCM7XX', if_true: files('npcm7xx_adc.c'))
+ system_ss.add(when: 'CONFIG_ZYNQ', if_true: files('zynq-xadc.c'))
+--- a/hw/arm/Kconfig
++++ b/hw/arm/Kconfig
+@@ -696,6 +696,7 @@
+     select FSL_IMX6UL_CCM
+     select FSL_IMX7_SNVS
+     select GPIO_IMX
++    select IMX6UL_ADC
+     select IMX6UL_LCDIF
+     select IMX_EPIT
+     select IMX_FEC
+--- a/hw/arm/fsl-imx6ul.c
++++ b/hw/arm/fsl-imx6ul.c
+@@ -127,6 +127,11 @@
+     object_initialize_child(obj, "snvs", &s->snvs, TYPE_IMX7_SNVS);
+ 
+     object_initialize_child(obj, "rngb", &s->rngb, TYPE_IMX_RNGC);
++
++    for (i = 0; i < FSL_IMX6UL_NUM_ADCS; i++) {
++        snprintf(name, sizeof(name), "adc%d", i + 1);
++        object_initialize_child(obj, name, &s->adc[i], TYPE_IMX6UL_ADC);
++    }
+ 
+     for (i = 0; i < FSL_IMX6UL_NUM_CANS; i++) {
+         snprintf(name, sizeof(name), "flexcan%d", i + 1);
+@@ -751,14 +756,18 @@
+      * ADCs
+      */
+     for (i = 0; i < FSL_IMX6UL_NUM_ADCS; i++) {
+-        static const hwaddr FSL_IMX6UL_ADCn_ADDR[FSL_IMX6UL_NUM_ADCS] = {
+-            FSL_IMX6UL_ADC1_ADDR,
+-            FSL_IMX6UL_ADC2_ADDR,
++        static const struct {
++            hwaddr addr;
++            unsigned irq;
++        } controllers[FSL_IMX6UL_NUM_ADCS] = {
++            { FSL_IMX6UL_ADC1_ADDR, FSL_IMX6UL_ADC1_IRQ },
++            { FSL_IMX6UL_ADC2_ADDR, FSL_IMX6UL_ADC2_IRQ },
+         };
++        SysBusDevice *adc = SYS_BUS_DEVICE(&s->adc[i]);
+ 
+-        snprintf(name, NAME_SIZE, "adc%d", i);
+-        create_unimplemented_device(name, FSL_IMX6UL_ADCn_ADDR[i],
+-                                    FSL_IMX6UL_ADCn_SIZE);
++        sysbus_realize(adc, &error_abort);
++        sysbus_mmio_map(adc, 0, controllers[i].addr);
++        sysbus_connect_irq(adc, 0, qdev_get_gpio_in(gic, controllers[i].irq));
+     }
+ 
+     /*
+--- a/include/hw/arm/fsl-imx6ul.h
++++ b/include/hw/arm/fsl-imx6ul.h
+@@ -27,6 +27,7 @@
+ #include "hw/watchdog/wdt_imx2.h"
+ #include "hw/gpio/imx_gpio.h"
+ #include "hw/char/imx_serial.h"
++#include "hw/adc/imx6ul_adc.h"
+ #include "hw/timer/imx_gpt.h"
+ #include "hw/timer/imx_epit.h"
+ #include "hw/i2c/imx_i2c.h"
+@@ -90,6 +91,7 @@
+     IMXUSBPHYState     usbphy[FSL_IMX6UL_NUM_USB_PHYS];
+     ChipideaState      usb[FSL_IMX6UL_NUM_USBS];
+     IMX6ULLCDIFState   lcdif;
++    IMX6ULADCState     adc[FSL_IMX6UL_NUM_ADCS];
+     MemoryRegion       rom;
+     MemoryRegion       caam;
+     MemoryRegion       ocram;
+@@ -180,7 +182,6 @@
+ 
+     FSL_IMX6UL_ADC2_ADDR            = 0x0219C000,
+     FSL_IMX6UL_ADC1_ADDR            = 0x02198000,
+-    FSL_IMX6UL_ADCn_SIZE            = 0x100,
+ 
+     FSL_IMX6UL_USDHC2_ADDR          = 0x02194000,
+     FSL_IMX6UL_USDHC1_ADDR          = 0x02190000,
+--- /dev/null
++++ b/hw/adc/imx6ul_adc.c
+@@ -0,0 +1,229 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++
++#include "qemu/osdep.h"
++#include "hw/adc/imx6ul_adc.h"
++#include "hw/core/irq.h"
++#include "qemu/module.h"
++#include "migration/vmstate.h"
++
++enum {
++    REG_HC0 = 0x00 / 4,
++    REG_HC1 = 0x04 / 4,
++    REG_HS  = 0x08 / 4,
++    REG_R0  = 0x0c / 4,
++    REG_R1  = 0x10 / 4,
++    REG_CFG = 0x14 / 4,
++    REG_GC  = 0x18 / 4,
++    REG_GS  = 0x1c / 4,
++    REG_CV  = 0x20 / 4,
++    REG_OFS = 0x24 / 4,
++    REG_CAL = 0x28 / 4,
++    REG_PCTL = 0x30 / 4,
++};
++
++#define HC_AIEN         BIT(7)
++#define HC_CHANNEL      0x1f
++#define GC_CAL          BIT(7)
++#define GC_ADCO         BIT(6)
++#define GS_ADACT        BIT(2)
++#define GS_CALF         BIT(1)
++#define CFG_ADTRG       BIT(13)
++#define CFG_OVWREN      BIT(16)
++
++static void imx6ul_adc_update_irq(IMX6ULADCState *s)
++{
++    qemu_set_irq(s->irq, ((s->regs[REG_HS] & BIT(0)) &&
++                         (s->regs[REG_HC0] & HC_AIEN)) ||
++                        ((s->regs[REG_HS] & BIT(1)) &&
++                         (s->regs[REG_HC1] & HC_AIEN)));
++}
++
++static bool imx6ul_adc_software_trigger(IMX6ULADCState *s)
++{
++    return !(s->regs[REG_CFG] & CFG_ADTRG) &&
++           (s->regs[REG_HC0] & HC_CHANNEL) != HC_CHANNEL;
++}
++
++static void imx6ul_adc_schedule(IMX6ULADCState *s)
++{
++    unsigned divide = (s->regs[REG_CFG] >> 5) & 3;
++    /* Approximate conversion latency, scaled by the ADC clock divider. */
++    int64_t latency_ns = (s->regs[REG_GC] & GC_CAL ? 20000 : 2500) << divide;
++
++    s->regs[REG_GS] |= GS_ADACT;
++    timer_mod_ns(s->conversion, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
++                                  latency_ns);
++}
++
++static void imx6ul_adc_complete(void *opaque)
++{
++    IMX6ULADCState *s = opaque;
++    bool calibration = s->regs[REG_GC] & GC_CAL;
++    if (calibration) {
++        s->regs[REG_GC] &= ~GC_CAL;
++        s->regs[REG_CAL] = 0;
++    } else if (!(s->regs[REG_HS] & BIT(0)) ||
++               (s->regs[REG_CFG] & CFG_OVWREN)) {
++        static const unsigned resolution[] = { 8, 10, 12, 12 };
++        unsigned bits = resolution[(s->regs[REG_CFG] >> 2) & 3];
++        unsigned channel = s->regs[REG_HC0] & HC_CHANNEL;
++        unsigned mv = 0;
++
++        if (channel < ARRAY_SIZE(s->channel_mv)) {
++            mv = s->channel_mv[channel];
++        } else if (channel == 26) {
++            mv = 696; /* Nominal temperature-sensor voltage at 25 C. */
++        }
++        s->regs[REG_R0] = MIN(((uint32_t)mv << bits) / MAX(s->vref_mv, 1),
++                              (1u << bits) - 1);
++    }
++
++    s->regs[REG_HS] |= BIT(0);
++    s->regs[REG_GS] &= ~GS_ADACT;
++    if (!calibration && (s->regs[REG_GC] & GC_ADCO) &&
++        imx6ul_adc_software_trigger(s)) {
++        imx6ul_adc_schedule(s);
++    }
++    imx6ul_adc_update_irq(s);
++}
++
++static uint64_t imx6ul_adc_read(void *opaque, hwaddr offset, unsigned size)
++{
++    IMX6ULADCState *s = opaque;
++    unsigned reg = offset >> 2;
++    if (reg >= ARRAY_SIZE(s->regs)) {
++        return 0;
++    }
++    if (reg == REG_R0 || reg == REG_R1) {
++        s->regs[REG_HS] &= ~BIT(reg - REG_R0);
++        imx6ul_adc_update_irq(s);
++    }
++    return s->regs[reg];
++}
++
++static void imx6ul_adc_write(void *opaque, hwaddr offset, uint64_t value,
++                             unsigned size)
++{
++    IMX6ULADCState *s = opaque;
++    switch (offset >> 2) {
++    case REG_HC0:
++        s->regs[REG_HC0] = value & (HC_AIEN | HC_CHANNEL);
++        s->regs[REG_HS] &= ~BIT(0);
++        if (!(s->regs[REG_GC] & GC_CAL)) {
++            timer_del(s->conversion);
++            s->regs[REG_GS] &= ~GS_ADACT;
++            if (imx6ul_adc_software_trigger(s)) {
++                imx6ul_adc_schedule(s);
++            }
++        }
++        imx6ul_adc_update_irq(s);
++        break;
++    case REG_HC1:
++        s->regs[REG_HC1] = value & (HC_AIEN | HC_CHANNEL);
++        s->regs[REG_HS] &= ~BIT(1);
++        imx6ul_adc_update_irq(s);
++        break;
++    case REG_CFG:
++        s->regs[REG_CFG] = value & 0x1ffff;
++        break;
++    case REG_GC:
++        s->regs[REG_GC] = value & 0xff;
++        if (value & GC_CAL) {
++            s->regs[REG_HS] &= ~BIT(0);
++            s->regs[REG_GS] &= ~GS_CALF;
++            imx6ul_adc_update_irq(s);
++            imx6ul_adc_schedule(s);
++        }
++        break;
++    case REG_GS:
++        s->regs[REG_GS] &= ~(value & GS_CALF);
++        break;
++    case REG_CV:
++    case REG_OFS:
++    case REG_CAL:
++    case REG_PCTL:
++        s->regs[offset >> 2] = value;
++        break;
++    }
++}
++
++static const MemoryRegionOps imx6ul_adc_ops = {
++    .read = imx6ul_adc_read,
++    .write = imx6ul_adc_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid.min_access_size = 4,
++    .valid.max_access_size = 4,
++    .impl.min_access_size = 4,
++    .impl.max_access_size = 4,
++};
++
++static void imx6ul_adc_reset(DeviceState *dev)
++{
++    IMX6ULADCState *s = IMX6UL_ADC(dev);
++    timer_del(s->conversion);
++    memset(s->regs, 0, sizeof(s->regs));
++    s->regs[REG_HC0] = HC_CHANNEL;
++    s->regs[REG_HC1] = HC_CHANNEL;
++    s->regs[REG_CFG] = 0x200;
++    imx6ul_adc_update_irq(s);
++}
++
++static void imx6ul_adc_init(Object *obj)
++{
++    IMX6ULADCState *s = IMX6UL_ADC(obj);
++    s->vref_mv = 3300;
++    memory_region_init_io(&s->mmio, obj, &imx6ul_adc_ops, s,
++                          TYPE_IMX6UL_ADC, 0x4000);
++    sysbus_init_mmio(SYS_BUS_DEVICE(s), &s->mmio);
++    sysbus_init_irq(SYS_BUS_DEVICE(s), &s->irq);
++    s->conversion = timer_new_ns(QEMU_CLOCK_VIRTUAL, imx6ul_adc_complete, s);
++
++    object_property_add_uint16_ptr(obj, "reference-mv", &s->vref_mv,
++                                   OBJ_PROP_FLAG_READWRITE);
++    for (unsigned i = 0; i < ARRAY_SIZE(s->channel_mv); i++) {
++        g_autofree char *name = g_strdup_printf("channel-%u-mv", i);
++        object_property_add_uint16_ptr(obj, name, &s->channel_mv[i],
++                                       OBJ_PROP_FLAG_READWRITE);
++    }
++}
++
++static void imx6ul_adc_finalize(Object *obj)
++{
++    timer_free(IMX6UL_ADC(obj)->conversion);
++}
++
++static const VMStateDescription vmstate_imx6ul_adc = {
++    .name = TYPE_IMX6UL_ADC,
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .fields = (const VMStateField[]) {
++        VMSTATE_UINT32_ARRAY(regs, IMX6ULADCState, 13),
++        VMSTATE_UINT16_ARRAY(channel_mv, IMX6ULADCState, 16),
++        VMSTATE_UINT16(vref_mv, IMX6ULADCState),
++        VMSTATE_TIMER_PTR(conversion, IMX6ULADCState),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
++static void imx6ul_adc_class_init(ObjectClass *oc, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(oc);
++    device_class_set_legacy_reset(dc, imx6ul_adc_reset);
++    dc->vmsd = &vmstate_imx6ul_adc;
++}
++
++static const TypeInfo imx6ul_adc_type = {
++    .name = TYPE_IMX6UL_ADC,
++    .parent = TYPE_SYS_BUS_DEVICE,
++    .instance_size = sizeof(IMX6ULADCState),
++    .instance_init = imx6ul_adc_init,
++    .instance_finalize = imx6ul_adc_finalize,
++    .class_init = imx6ul_adc_class_init,
++};
++
++static void imx6ul_adc_register_types(void)
++{
++    type_register_static(&imx6ul_adc_type);
++}
++
++type_init(imx6ul_adc_register_types);
+--- /dev/null
++++ b/include/hw/adc/imx6ul_adc.h
+@@ -0,0 +1,23 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++
++#ifndef HW_ADC_IMX6UL_ADC_H
++#define HW_ADC_IMX6UL_ADC_H
++
++#include "hw/core/sysbus.h"
++#include "qemu/timer.h"
++
++#define TYPE_IMX6UL_ADC "imx6ul-adc"
++OBJECT_DECLARE_SIMPLE_TYPE(IMX6ULADCState, IMX6UL_ADC)
++
++struct IMX6ULADCState {
++    SysBusDevice parent_obj;
++
++    MemoryRegion mmio;
++    qemu_irq irq;
++    QEMUTimer *conversion;
++    uint32_t regs[13];
++    uint16_t channel_mv[16];
++    uint16_t vref_mv;
++};
++
++#endif

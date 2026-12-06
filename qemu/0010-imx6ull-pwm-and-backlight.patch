@@ -1,0 +1,609 @@
+--- a/hw/arm/Kconfig
++++ b/hw/arm/Kconfig
+@@ -703,6 +703,7 @@
+     select IMX_GPCV2
+     select IMX_GPT
+     select IMX_I2C
++    select IMX_PWM
+     select IMX_RNG
+     select IMX_SERIAL
+     select IMX_SPI
+--- a/hw/arm/fsl-imx6ul.c
++++ b/hw/arm/fsl-imx6ul.c
+@@ -128,6 +128,11 @@
+ 
+     object_initialize_child(obj, "rngb", &s->rngb, TYPE_IMX_RNGC);
+ 
++    for (i = 0; i < FSL_IMX6UL_NUM_PWMS; i++) {
++        snprintf(name, sizeof(name), "pwm%d", i + 1);
++        object_initialize_child(obj, name, &s->pwm[i], TYPE_IMX_PWM);
++    }
++
+     for (i = 0; i < FSL_IMX6UL_NUM_ADCS; i++) {
+         snprintf(name, sizeof(name), "adc%d", i + 1);
+         object_initialize_child(obj, name, &s->adc[i], TYPE_IMX6UL_ADC);
+@@ -704,20 +709,29 @@
+      * PWMs
+      */
+     for (i = 0; i < FSL_IMX6UL_NUM_PWMS; i++) {
+-        static const hwaddr FSL_IMX6UL_PWMn_ADDR[FSL_IMX6UL_NUM_PWMS] = {
+-            FSL_IMX6UL_PWM1_ADDR,
+-            FSL_IMX6UL_PWM2_ADDR,
+-            FSL_IMX6UL_PWM3_ADDR,
+-            FSL_IMX6UL_PWM4_ADDR,
+-            FSL_IMX6UL_PWM5_ADDR,
+-            FSL_IMX6UL_PWM6_ADDR,
+-            FSL_IMX6UL_PWM7_ADDR,
+-            FSL_IMX6UL_PWM8_ADDR,
++        static const struct {
++            hwaddr addr;
++            unsigned irq;
++        } controllers[FSL_IMX6UL_NUM_PWMS] = {
++            { FSL_IMX6UL_PWM1_ADDR, FSL_IMX6UL_PWM1_IRQ },
++            { FSL_IMX6UL_PWM2_ADDR, FSL_IMX6UL_PWM2_IRQ },
++            { FSL_IMX6UL_PWM3_ADDR, FSL_IMX6UL_PWM3_IRQ },
++            { FSL_IMX6UL_PWM4_ADDR, FSL_IMX6UL_PWM4_IRQ },
++            { FSL_IMX6UL_PWM5_ADDR, FSL_IMX6UL_PWM5_IRQ },
++            { FSL_IMX6UL_PWM6_ADDR, FSL_IMX6UL_PWM6_IRQ },
++            { FSL_IMX6UL_PWM7_ADDR, FSL_IMX6UL_PWM7_IRQ },
++            { FSL_IMX6UL_PWM8_ADDR, FSL_IMX6UL_PWM8_IRQ },
+         };
++        DeviceState *pwm = DEVICE(&s->pwm[i]);
+ 
+-        snprintf(name, NAME_SIZE, "pwm%d", i);
+-        create_unimplemented_device(name, FSL_IMX6UL_PWMn_ADDR[i],
+-                                    FSL_IMX6UL_PWMn_SIZE);
++        object_property_set_link(OBJECT(pwm), "clock-control-module",
++                                 OBJECT(&s->ccm), &error_abort);
++        sysbus_realize(SYS_BUS_DEVICE(pwm), &error_abort);
++        sysbus_mmio_map(SYS_BUS_DEVICE(pwm), 0, controllers[i].addr);
++        sysbus_connect_irq(SYS_BUS_DEVICE(pwm), 0,
++                           qdev_get_gpio_in(gic, controllers[i].irq));
++        qdev_connect_gpio_out_named(DEVICE(&s->ccm), "pwm-clock", i,
++            qdev_get_gpio_in_named(pwm, "clock-enabled", 0));
+     }
+ 
+     /*
+--- a/hw/arm/mcimx6ul-evk.c
++++ b/hw/arm/mcimx6ul-evk.c
+@@ -48,6 +48,8 @@
+     ALPHA_KEY_MUX = 0x08c,
+     ALPHA_I2C_PULLUP_MUX = 0x0b4,
+     ALPHA_LCD_ID_MUX = 0x174,
++    ALPHA_LCD_BACKLIGHT_MUX = 0x07c,
++    ALPHA_LCD_BACKLIGHT_PIN = 8,
+     ALPHA_SD_DETECT_MUX = 0x090,
+     ALPHA_MOTION_CS_MUX = 0x094,
+     ALPHA_SNVS_MUX = 0x00c,
+@@ -293,7 +295,23 @@
+     memory_region_add_subregion(get_system_memory(), ALPHA_AIPS3_BASE, &s->aips);
+     qdev_init_gpio_in_named(dev, alpha_key_input, "key", 1);
+ }
++
++static void alpha_lcd_backlight(Object *obj, Visitor *visitor, const char *name,
++                                void *opaque, Error **errp)
++{
++    AlphaPads *s = ALPHA_PADS(obj);
++    uint32_t mux = s->iomux_regs[ALPHA_LCD_BACKLIGHT_MUX / 4] & 0xf;
++    uint32_t duty = 0;
+ 
++    if (mux == 0) {
++        duty = imx_pwm_duty_permille(&s->soc->pwm[0]);
++    } else if (mux == ALPHA_GPIO_MODE) {
++        const IMXGPIOState *gpio = &s->soc->gpio[0];
++        duty = (gpio->gdir & gpio->dr & BIT(ALPHA_LCD_BACKLIGHT_PIN)) ? 1000 : 0;
++    }
++    visit_type_uint32(visitor, name, &duty, errp);
++}
++
+ static void alpha_pads_class_init(ObjectClass *class, const void *data)
+ {
+     DeviceClass *dc = DEVICE_CLASS(class);
+@@ -303,6 +321,9 @@
+     RESETTABLE_CLASS(class)->phases.exit = alpha_pads_reset_exit;
+     object_class_property_add_bool(class, "led-on", alpha_led_on, NULL);
+     object_class_property_add_bool(class, "beep-on", alpha_beep_on, NULL);
++    object_class_property_add(class, "backlight-permille", "uint32",
++                              &uint32_type_info, alpha_lcd_backlight, NULL,
++                              NULL, NULL);
+ }
+ 
+ static const TypeInfo alpha_pads_type = {
+--- a/hw/misc/imx6ul_ccm.c
++++ b/hw/misc/imx6ul_ccm.c
+@@ -557,6 +557,20 @@
+     for (unsigned pin = 0; pin < ARRAY_SIZE(gates); pin++) {
+         unsigned gate = (s->ccm[gates[pin].reg] >> gates[pin].shift) & 3;
+         qemu_set_irq(s->gpio_clock[pin], gate != 0);
++    }
++}
++
++static void imx6ul_ccm_update_pwm_clocks(IMX6ULCCMState *s)
++{
++    static const struct { unsigned reg, shift; } gates[] = {
++        { CCM_CCGR4, 16 }, { CCM_CCGR4, 18 }, { CCM_CCGR4, 20 },
++        { CCM_CCGR4, 22 }, { CCM_CCGR6, 26 }, { CCM_CCGR6, 28 },
++        { CCM_CCGR6, 30 }, { CCM_CCGR6, 16 },
++    };
++
++    for (unsigned i = 0; i < ARRAY_SIZE(gates); i++) {
++        bool enabled = extract32(s->ccm[gates[i].reg], gates[i].shift, 2);
++        qemu_set_irq(s->pwm_clock[i], enabled);
+     }
+ }
+ 
+@@ -598,6 +612,7 @@
+     s->ccm[CCM_CCGR6] = 0xFFFFFFFF;
+     s->ccm[CCM_CMEOR] = 0xFFFFFFFF;
+     imx6ul_ccm_update_gpio_clocks(s);
++    imx6ul_ccm_update_pwm_clocks(s);
+ 
+     s->analog[CCM_ANALOG_PLL_ARM] = 0x00013063;
+     s->analog[CCM_ANALOG_PLL_USB1] = 0x00012000;
+@@ -679,6 +694,10 @@
+     if (index >= CCM_CCGR0 && index <= CCM_CCGR3) {
+         imx6ul_ccm_update_gpio_clocks(s);
+     }
++    if (index == CCM_CCGR4 || index == CCM_CCGR6 || index == CCM_CSCMR1 ||
++        index == CCM_CBCDR || index == CCM_CBCMR) {
++        imx6ul_ccm_update_pwm_clocks(s);
++    }
+ }
+ 
+ static uint64_t imx6ul_analog_read(void *opaque, hwaddr offset, unsigned size)
+@@ -933,6 +952,7 @@
+     memory_region_add_subregion(&s->container, 0x4000, &s->ioanalog);
+ 
+     qdev_init_gpio_out_named(DEVICE(obj), s->gpio_clock, "gpio-clock", 5);
++    qdev_init_gpio_out_named(DEVICE(obj), s->pwm_clock, "pwm-clock", 8);
+     sysbus_init_mmio(sd, &s->container);
+ }
+ 
+--- a/hw/timer/Kconfig
++++ b/hw/timer/Kconfig
+@@ -25,6 +25,9 @@
+ 
+ config IMX_EPIT
+     bool
++
++config IMX_PWM
++    bool
+     depends on IMX_CCM
+     select PTIMER
+ 
+--- a/hw/timer/meson.build
++++ b/hw/timer/meson.build
+@@ -16,6 +16,7 @@
+ system_ss.add(when: 'CONFIG_HPET_C', if_true: files('hpet.c'))
+ system_ss.add(when: 'CONFIG_I8254', if_true: files('i8254_common.c', 'i8254.c'))
+ system_ss.add(when: 'CONFIG_IMX_EPIT', if_true: files('imx_epit.c'))
++system_ss.add(when: 'CONFIG_IMX_PWM', if_true: files('imx_pwm.c'))
+ system_ss.add(when: 'CONFIG_IMX_GPT', if_true: files('imx_gpt.c'))
+ system_ss.add(when: 'CONFIG_MIPS_CPS', if_true: files('mips_gictimer.c'))
+ system_ss.add(when: 'CONFIG_MSF2', if_true: files('mss-timer.c'))
+--- a/include/hw/arm/fsl-imx6ul.h
++++ b/include/hw/arm/fsl-imx6ul.h
+@@ -30,6 +30,7 @@
+ #include "hw/adc/imx6ul_adc.h"
+ #include "hw/timer/imx_gpt.h"
+ #include "hw/timer/imx_epit.h"
++#include "hw/timer/imx_pwm.h"
+ #include "hw/i2c/imx_i2c.h"
+ #include "hw/sd/sdhci.h"
+ #include "hw/ssi/imx_spi.h"
+@@ -74,6 +75,7 @@
+     A15MPPrivState     a7mpcore;
+     IMXGPTState        gpt[FSL_IMX6UL_NUM_GPTS];
+     IMXEPITState       epit[FSL_IMX6UL_NUM_EPITS];
++    IMXPWMState        pwm[FSL_IMX6UL_NUM_PWMS];
+     IMXGPIOState       gpio[FSL_IMX6UL_NUM_GPIOS];
+     IMX6ULCCMState     ccm;
+     IMX6SRCState       src;
+@@ -270,7 +272,6 @@
+     FSL_IMX6UL_PWM3_ADDR            = 0x02088000,
+     FSL_IMX6UL_PWM2_ADDR            = 0x02084000,
+     FSL_IMX6UL_PWM1_ADDR            = 0x02080000,
+-    FSL_IMX6UL_PWMn_SIZE            = 0x20,
+ 
+     FSL_IMX6UL_AIPS1_CFG_ADDR       = 0x0207C000,
+     FSL_IMX6UL_AIPS1_CFG_SIZE       = (16 * KiB),
+--- a/include/hw/misc/imx6ul_ccm.h
++++ b/include/hw/misc/imx6ul_ccm.h
+@@ -221,6 +221,7 @@
+ 
+     uint32_t digprog;
+     qemu_irq gpio_clock[5];
++    qemu_irq pwm_clock[8];
+     uint32_t ccm[CCM_MAX];
+     uint32_t analog[CCM_ANALOG_MAX];
+ 
+--- /dev/null
++++ b/hw/timer/imx_pwm.c
+@@ -0,0 +1,356 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++#include "qemu/osdep.h"
++#include "hw/timer/imx_pwm.h"
++#include "hw/core/irq.h"
++#include "hw/core/qdev-properties.h"
++#include "qemu/module.h"
++#include "migration/vmstate.h"
++
++enum {
++    PWM_CR = 0x00,
++    PWM_SR = 0x04,
++    PWM_IR = 0x08,
++    PWM_SAR = 0x0c,
++    PWM_PR = 0x10,
++    PWM_CNR = 0x14,
++};
++
++#define CR_ENABLE BIT(0)
++#define CR_RESET BIT(3)
++#define SR_FIFO BIT(3)
++#define SR_ROLLOVER BIT(4)
++#define SR_COMPARE BIT(5)
++#define SR_OVERRUN BIT(6)
++#define SR_FLAGS (SR_FIFO | SR_ROLLOVER | SR_COMPARE | SR_OVERRUN)
++
++static unsigned imx_pwm_period_ticks(const IMXPWMState *s)
++{
++    return MIN(s->period, 0xfffe) + 2;
++}
++
++static uint64_t imx_pwm_cycle_ns(IMXPWMState *s)
++{
++    static const IMXClk sources[] = { CLK_NONE, CLK_IPG, CLK_IPG_HIGH, CLK_32k };
++    uint32_t freq;
++    unsigned prescale;
++
++    if (!s->clock_enabled || !(s->control & CR_ENABLE)) {
++        return 0;
++    }
++    freq = imx_ccm_get_clock_frequency(s->ccm, sources[(s->control >> 16) & 3]);
++    if (!freq) {
++        return 0;
++    }
++    prescale = ((s->control >> 4) & 0xfff) + 1;
++    return ((uint64_t)imx_pwm_period_ticks(s) * prescale * NANOSECONDS_PER_SECOND
++            + freq - 1) / freq;
++}
++
++static void imx_pwm_take_sample(IMXPWMState *s)
++{
++    if (s->count) {
++        s->sample = s->fifo[s->head];
++        s->head = (s->head + 1) % ARRAY_SIZE(s->fifo);
++        s->count--;
++    }
++    /* FWM selects how many free words raise the watermark, from 1 to 4. */
++    if (ARRAY_SIZE(s->fifo) - s->count >= ((s->control >> 26) & 3) + 1) {
++        s->status |= SR_FIFO;
++    }
++    s->repeats = 1u << ((s->control >> 1) & 3);
++}
++
++static uint64_t imx_pwm_compare_ns(const IMXPWMState *s)
++{
++    return MIN(s->sample, imx_pwm_period_ticks(s)) * s->cycle_ns /
++           imx_pwm_period_ticks(s);
++}
++
++static void imx_pwm_sync(IMXPWMState *s, int64_t now)
++{
++    uint64_t elapsed, cycles;
++    if (!s->cycle_ns || now < s->start_ns) {
++        return;
++    }
++
++    elapsed = now - s->start_ns;
++    cycles = elapsed / s->cycle_ns;
++    if (cycles) {
++        s->status |= SR_ROLLOVER;
++        if ((!s->compare_done || cycles > 1) &&
++            s->sample <= imx_pwm_period_ticks(s)) {
++            s->status |= SR_COMPARE;
++        }
++        s->start_ns += cycles * s->cycle_ns;
++        s->compare_done = false;
++        while (s->count && cycles >= s->repeats) {
++            cycles -= s->repeats;
++            imx_pwm_take_sample(s);
++        }
++        s->repeats -= cycles % s->repeats;
++    }
++    if (!s->compare_done && s->sample <= imx_pwm_period_ticks(s) &&
++        now - s->start_ns >= imx_pwm_compare_ns(s)) {
++        s->status |= SR_COMPARE;
++        s->compare_done = true;
++    }
++}
++
++static void imx_pwm_update(IMXPWMState *s, int64_t now)
++{
++    uint32_t pending = ((s->interrupt & 7) << 3) & ~s->status;
++    bool boundary = s->count || (pending & SR_ROLLOVER) ||
++                    ((pending & SR_COMPARE) && s->compare_done);
++    int64_t next = INT64_MAX;
++
++    qemu_set_irq(s->irq, !!(((s->interrupt & 7) << 3) & s->status));
++    if (s->cycle_ns) {
++        if (boundary) {
++            next = s->start_ns + s->cycle_ns;
++        }
++        if ((pending & SR_COMPARE) && !s->compare_done &&
++            s->sample <= imx_pwm_period_ticks(s)) {
++            next = MIN(next, s->start_ns + (int64_t)imx_pwm_compare_ns(s));
++        }
++    }
++    if (next == INT64_MAX) {
++        timer_del(s->timer);
++    } else {
++        timer_mod_ns(s->timer, MAX(now + 1, next));
++    }
++}
++
++static void imx_pwm_tick(void *opaque)
++{
++    IMXPWMState *s = opaque;
++    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++    imx_pwm_sync(s, now);
++    imx_pwm_update(s, now);
++}
++
++static unsigned imx_pwm_counter(const IMXPWMState *s, int64_t now)
++{
++    if (!s->cycle_ns) {
++        return s->clock_frozen ? s->frozen_counter : 0;
++    }
++    return (now - s->start_ns) * imx_pwm_period_ticks(s) / s->cycle_ns;
++}
++
++static void imx_pwm_rescale(IMXPWMState *s, int64_t now)
++{
++    uint64_t cycle_ns = imx_pwm_cycle_ns(s);
++
++    if (!(s->control & CR_ENABLE)) {
++        s->clock_frozen = false;
++        s->compare_done = false;
++    } else if (cycle_ns != s->cycle_ns) {
++        unsigned ticks = imx_pwm_period_ticks(s);
++        unsigned counter = MIN(imx_pwm_counter(s, now), ticks - 1);
++
++        if (!cycle_ns) {
++            s->clock_frozen = true;
++            s->frozen_counter = counter;
++        } else {
++            if (!s->cycle_ns && !s->clock_frozen) {
++                imx_pwm_take_sample(s);
++                s->compare_done = false;
++            }
++            s->start_ns = now - counter * cycle_ns / ticks;
++            s->clock_frozen = false;
++        }
++    }
++    s->cycle_ns = cycle_ns;
++    imx_pwm_update(s, now);
++}
++
++static void imx_pwm_clock(void *opaque, int line, int level)
++{
++    IMXPWMState *s = opaque;
++    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++    imx_pwm_sync(s, now);
++    s->clock_enabled = level;
++    imx_pwm_rescale(s, now);
++}
++
++unsigned imx_pwm_duty_permille(IMXPWMState *s)
++{
++    unsigned mode = (s->control >> 18) & 3;
++    unsigned duty;
++    imx_pwm_tick(s);
++    if (!s->cycle_ns || mode >= 2) {
++        return 0;
++    }
++    duty = MIN(s->sample, imx_pwm_period_ticks(s)) * 1000u /
++           imx_pwm_period_ticks(s);
++    return mode ? 1000 - duty : duty;
++}
++
++static bool imx_pwm_level(Object *obj, Error **errp)
++{
++    IMXPWMState *s = IMX_PWM(obj);
++    unsigned mode = (s->control >> 18) & 3;
++    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++    imx_pwm_tick(s);
++    if (!s->cycle_ns || mode >= 2) {
++        return false;
++    }
++    return (now - s->start_ns < imx_pwm_compare_ns(s)) != (mode != 0);
++}
++
++static uint64_t imx_pwm_read(void *opaque, hwaddr offset, unsigned size)
++{
++    IMXPWMState *s = opaque;
++    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++    imx_pwm_sync(s, now);
++    imx_pwm_update(s, now);
++
++    switch (offset) {
++    case PWM_CR:
++        return s->control;
++    case PWM_SR:
++        return s->status | s->count;
++    case PWM_IR:
++        return s->interrupt;
++    case PWM_SAR:
++        return s->cycle_ns ? s->sample : 0;
++    case PWM_PR:
++        return s->period;
++    case PWM_CNR:
++        return imx_pwm_counter(s, now);
++    default:
++        return 0;
++    }
++}
++
++static void imx_pwm_reset(DeviceState *dev)
++{
++    IMXPWMState *s = IMX_PWM(dev);
++    s->control = s->status = s->interrupt = 0;
++    s->period = 0xfffe;
++    s->sample = s->count = s->head = 0;
++    s->repeats = 1;
++    s->compare_done = false;
++    s->clock_frozen = false;
++    s->frozen_counter = 0;
++    s->cycle_ns = 0;
++    s->start_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++    timer_del(s->timer);
++    qemu_irq_lower(s->irq);
++}
++
++static void imx_pwm_write(void *opaque, hwaddr offset, uint64_t value,
++                          unsigned size)
++{
++    IMXPWMState *s = opaque;
++    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++    imx_pwm_sync(s, now);
++
++    switch (offset) {
++    case PWM_CR:
++        if (value & CR_RESET) {
++            imx_pwm_reset(DEVICE(s));
++            return;
++        }
++        s->control = value & 0x0fffffff;
++        break;
++    case PWM_SR:
++        s->status &= ~(value & SR_FLAGS);
++        /*
++         * A cleared compare flag is reasserted only at the next match.
++         * Its interrupt scheduler accounts for that period below.
++         */
++        break;
++    case PWM_IR:
++        s->interrupt = value & 7;
++        break;
++    case PWM_SAR:
++        if (s->count == ARRAY_SIZE(s->fifo)) {
++            s->status |= SR_OVERRUN;
++        } else {
++            s->fifo[(s->head + s->count++) % ARRAY_SIZE(s->fifo)] = value;
++        }
++        break;
++    case PWM_PR:
++        s->period = value;
++        break;
++    }
++    imx_pwm_rescale(s, now);
++}
++
++static const MemoryRegionOps imx_pwm_ops = {
++    .read = imx_pwm_read,
++    .write = imx_pwm_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = { .min_access_size = 4, .max_access_size = 4 },
++    .impl = { .min_access_size = 4, .max_access_size = 4 },
++};
++
++static const Property imx_pwm_properties[] = {
++    DEFINE_PROP_LINK("clock-control-module", IMXPWMState, ccm, TYPE_IMX_CCM,
++                     IMXCCMState *),
++};
++
++static void imx_pwm_init(Object *obj)
++{
++    IMXPWMState *s = IMX_PWM(obj);
++    memory_region_init_io(&s->mmio, obj, &imx_pwm_ops, s, TYPE_IMX_PWM, 0x4000);
++    sysbus_init_mmio(SYS_BUS_DEVICE(s), &s->mmio);
++    sysbus_init_irq(SYS_BUS_DEVICE(s), &s->irq);
++    s->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, imx_pwm_tick, s);
++    qdev_init_gpio_in_named(DEVICE(s), imx_pwm_clock, "clock-enabled", 1);
++}
++
++static void imx_pwm_finalize(Object *obj)
++{
++    timer_free(IMX_PWM(obj)->timer);
++}
++
++static const VMStateDescription vmstate_imx_pwm = {
++    .name = TYPE_IMX_PWM,
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .fields = (const VMStateField[]) {
++        VMSTATE_UINT32(control, IMXPWMState),
++        VMSTATE_UINT32(status, IMXPWMState),
++        VMSTATE_UINT32(interrupt, IMXPWMState),
++        VMSTATE_UINT16(period, IMXPWMState),
++        VMSTATE_UINT16(sample, IMXPWMState),
++        VMSTATE_UINT16(frozen_counter, IMXPWMState),
++        VMSTATE_UINT16_ARRAY(fifo, IMXPWMState, 4),
++        VMSTATE_UINT8(count, IMXPWMState),
++        VMSTATE_UINT8(head, IMXPWMState),
++        VMSTATE_UINT8(repeats, IMXPWMState),
++        VMSTATE_BOOL(clock_enabled, IMXPWMState),
++        VMSTATE_BOOL(compare_done, IMXPWMState),
++        VMSTATE_BOOL(clock_frozen, IMXPWMState),
++        VMSTATE_INT64(start_ns, IMXPWMState),
++        VMSTATE_UINT64(cycle_ns, IMXPWMState),
++        VMSTATE_TIMER_PTR(timer, IMXPWMState),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
++static void imx_pwm_class_init(ObjectClass *oc, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(oc);
++    dc->vmsd = &vmstate_imx_pwm;
++    device_class_set_legacy_reset(dc, imx_pwm_reset);
++    device_class_set_props(dc, imx_pwm_properties);
++    object_class_property_add_bool(oc, "output-level", imx_pwm_level, NULL);
++}
++
++static const TypeInfo imx_pwm_type = {
++    .name = TYPE_IMX_PWM,
++    .parent = TYPE_SYS_BUS_DEVICE,
++    .instance_size = sizeof(IMXPWMState),
++    .instance_init = imx_pwm_init,
++    .instance_finalize = imx_pwm_finalize,
++    .class_init = imx_pwm_class_init,
++};
++
++static void imx_pwm_register_types(void)
++{
++    type_register_static(&imx_pwm_type);
++}
++
++type_init(imx_pwm_register_types);
+--- /dev/null
++++ b/include/hw/timer/imx_pwm.h
+@@ -0,0 +1,28 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++#ifndef HW_TIMER_IMX_PWM_H
++#define HW_TIMER_IMX_PWM_H
++
++#include "hw/core/sysbus.h"
++#include "hw/misc/imx_ccm.h"
++#include "qemu/timer.h"
++
++#define TYPE_IMX_PWM "imx-pwm"
++OBJECT_DECLARE_SIMPLE_TYPE(IMXPWMState, IMX_PWM)
++
++struct IMXPWMState {
++    SysBusDevice parent_obj;
++    MemoryRegion mmio;
++    qemu_irq irq;
++    QEMUTimer *timer;
++    IMXCCMState *ccm;
++    uint32_t control, status, interrupt;
++    uint16_t period, sample, frozen_counter, fifo[4];
++    uint8_t count, head, repeats;
++    bool clock_enabled, compare_done, clock_frozen;
++    int64_t start_ns;
++    uint64_t cycle_ns;
++};
++
++unsigned imx_pwm_duty_permille(IMXPWMState *s);
++
++#endif

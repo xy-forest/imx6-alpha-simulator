@@ -1,0 +1,77 @@
+--- a/hw/arm/mcimx6ul-evk.c
++++ b/hw/arm/mcimx6ul-evk.c
+@@ -28,6 +28,7 @@
+ #include "qemu/log.h"
+ #include "qemu/module.h"
+ #include "system/qtest.h"
++#include "system/reset.h"
+ 
+ #define TYPE_ALPHA_MACHINE MACHINE_TYPE_NAME("alientek-imx6ull-alpha")
+ OBJECT_DECLARE_SIMPLE_TYPE(AlphaMachineState, ALPHA_MACHINE)
+@@ -37,6 +38,7 @@
+     bool sd_boot;
+     bool emmc;
+     unsigned boot_slot;
++    BlockBackend *boot_media;
+     CanBusState *canbus[FSL_IMX6UL_NUM_CANS];
+ };
+ 
+@@ -476,10 +478,39 @@
+     alpha_boot_word(code, 0xe1a00000);
+     alpha_boot_word(code, 0xe1a00000);
+     alpha_boot_word(code, entry);
+-    rom_add_blob_fixed("alpha.sd.image", image, size, start);
+-    rom_add_blob_fixed("alpha.sd.reset-vector", code->data,
+-                       code->len * sizeof(uint32_t), FSL_IMX6UL_ROM_ADDR);
++    AddressSpace *as = &address_space_memory;
++    size_t code_size = code->len * sizeof(uint32_t);
++
++    if (address_space_write_rom(as, start, MEMTXATTRS_UNSPECIFIED,
++                                image, size) != MEMTX_OK ||
++        address_space_write_rom(as, FSL_IMX6UL_ROM_ADDR, MEMTXATTRS_UNSPECIFIED,
++                                code->data, code_size) != MEMTX_OK) {
++        error_setg(errp, "Cannot load i.MX6 boot image into guest memory");
++        return false;
++    }
++    address_space_flush_icache_range(as, start, size);
++    address_space_flush_icache_range(as, FSL_IMX6UL_ROM_ADDR, code_size);
+     return true;
++}
++
++static void alpha_reset_sd_boot(void *opaque)
++{
++    AlphaMachineState *alpha = opaque;
++    Error *err = NULL;
++
++    if (!alpha_boot_sd(MACHINE(alpha), alpha->boot_media, &err)) {
++        /* An invalid image must not run the firmware from the last boot. */
++        static const uint32_t stopped[] = {
++            const_le32(0xe320f003), /* wfi */
++            const_le32(0xeafffffd), /* b back to wfi */
++        };
++
++        address_space_write_rom(&address_space_memory, FSL_IMX6UL_ROM_ADDR,
++                                MEMTXATTRS_UNSPECIFIED, stopped, sizeof(stopped));
++        address_space_flush_icache_range(&address_space_memory,
++                                         FSL_IMX6UL_ROM_ADDR, sizeof(stopped));
++        error_report_err(err);
++    }
+ }
+ 
+ static void alpha_linux_setup(ARMCPU *cpu, const struct arm_boot_info *info)
+@@ -604,9 +635,12 @@
+ 
+         di = drive_get(IF_SD, 0, i);
+         blk = di ? blk_by_legacy_dinfo(di) : NULL;
+-        if (alpha && alpha->sd_boot && i == alpha->boot_slot &&
+-            !alpha_boot_sd(machine, blk, &error_fatal)) {
+-            return;
++        if (alpha && alpha->sd_boot && i == alpha->boot_slot) {
++            if (!alpha_boot_sd(machine, blk, &error_fatal)) {
++                return;
++            }
++            alpha->boot_media = blk;
++            qemu_register_reset_nosnapshotload(alpha_reset_sd_boot, alpha);
+         }
+         if (pads && i == 0) {
+             pads->sd_inserted = blk && blk_is_inserted(blk);

@@ -1,0 +1,261 @@
+--- a/hw/arm/Kconfig
++++ b/hw/arm/Kconfig
+@@ -691,6 +691,7 @@
+     depends on TCG && ARM
+     imply I2C_DEVICES
+     select A15MPCORE
++    select CAN_FLEXCAN
+     select FSL_IMX6_SRC
+     select FSL_IMX6UL_CCM
+     select FSL_IMX7_SNVS
+--- a/hw/arm/fsl-imx6ul.c
++++ b/hw/arm/fsl-imx6ul.c
+@@ -127,6 +127,11 @@
+     object_initialize_child(obj, "snvs", &s->snvs, TYPE_IMX7_SNVS);
+ 
+     object_initialize_child(obj, "rngb", &s->rngb, TYPE_IMX_RNGC);
++
++    for (i = 0; i < FSL_IMX6UL_NUM_CANS; i++) {
++        snprintf(name, sizeof(name), "flexcan%d", i + 1);
++        object_initialize_child(obj, name, &s->flexcan[i], TYPE_CAN_FLEXCAN2);
++    }
+ 
+     /*
+      * GPIOs
+@@ -716,18 +721,24 @@
+     create_unimplemented_device("asrc", FSL_IMX6UL_ASRC_ADDR,
+                                 FSL_IMX6UL_ASRC_SIZE);
+ 
+-    /*
+-     * CANs
+-     */
+-    for (i = 0; i < FSL_IMX6UL_NUM_CANS; i++) {
+-        static const hwaddr FSL_IMX6UL_CANn_ADDR[FSL_IMX6UL_NUM_CANS] = {
+-            FSL_IMX6UL_CAN1_ADDR,
+-            FSL_IMX6UL_CAN2_ADDR,
++    for (i = 0; i < FSL_IMX6UL_NUM_CANS; i++) {
++        static const struct {
++            hwaddr addr;
++            unsigned irq;
++        } controllers[FSL_IMX6UL_NUM_CANS] = {
++            { FSL_IMX6UL_CAN1_ADDR, FSL_IMX6UL_CAN1_IRQ },
++            { FSL_IMX6UL_CAN2_ADDR, FSL_IMX6UL_CAN2_IRQ },
+         };
++        DeviceState *can = DEVICE(&s->flexcan[i]);
+ 
+-        snprintf(name, NAME_SIZE, "can%d", i);
+-        create_unimplemented_device(name, FSL_IMX6UL_CANn_ADDR[i],
+-                                    FSL_IMX6UL_CANn_SIZE);
++        object_property_set_link(OBJECT(can), "clock-control-module",
++                                 OBJECT(&s->ccm), &error_abort);
++        object_property_set_link(OBJECT(can), "canbus",
++                                 OBJECT(s->canbus[i]), &error_abort);
++        sysbus_realize(SYS_BUS_DEVICE(can), &error_abort);
++        sysbus_mmio_map(SYS_BUS_DEVICE(can), 0, controllers[i].addr);
++        sysbus_connect_irq(SYS_BUS_DEVICE(can), 0,
++                           qdev_get_gpio_in(gic, controllers[i].irq));
+     }
+ 
+     /*
+--- a/hw/arm/mcimx6ul-evk.c
++++ b/hw/arm/mcimx6ul-evk.c
+@@ -37,6 +37,7 @@
+     bool sd_boot;
+     bool emmc;
+     unsigned boot_slot;
++    CanBusState *canbus[FSL_IMX6UL_NUM_CANS];
+ };
+ 
+ #define TYPE_ALPHA_PADS "alientek-alpha-pads"
+@@ -496,6 +497,9 @@
+     }
+     if (alpha) {
+         s->ccm.digprog = 0x00650000;
++        for (unsigned i = 0; i < FSL_IMX6UL_NUM_CANS; i++) {
++            s->canbus[i] = alpha->canbus[i];
++        }
+         for (unsigned port = 0; port < ARRAY_SIZE(s->eth); port++) {
+             object_property_set_bool(OBJECT(&s->eth[port]), "lan8720", true, &error_fatal);
+         }
+@@ -645,5 +649,33 @@
+                                           "uSDHC port to boot (1 by default)");
+ }
+ 
+-DEFINE_MACHINE_EXTENDED("alientek-imx6ull-alpha", MACHINE, AlphaMachineState,
+-                        alientek_alpha_machine_init, false, false, NULL)
++static void alientek_alpha_instance_init(Object *obj)
++{
++    AlphaMachineState *s = ALPHA_MACHINE(obj);
++    for (unsigned i = 0; i < FSL_IMX6UL_NUM_CANS; i++) {
++        g_autofree char *name = g_strdup_printf("canbus%u", i);
++        object_property_add_link(obj, name, TYPE_CAN_BUS,
++                                 (Object **)&s->canbus[i],
++                                 object_property_allow_set_link, 0);
++    }
++}
++
++static void alientek_alpha_class_init(ObjectClass *oc, const void *data)
++{
++    alientek_alpha_machine_init(MACHINE_CLASS(oc));
++}
++
++static const TypeInfo alientek_alpha_type = {
++    .name = TYPE_ALPHA_MACHINE,
++    .parent = TYPE_MACHINE,
++    .instance_size = sizeof(AlphaMachineState),
++    .instance_init = alientek_alpha_instance_init,
++    .class_init = alientek_alpha_class_init,
++};
++
++static void alientek_alpha_register_types(void)
++{
++    type_register_static(&alientek_alpha_type);
++}
++
++type_init(alientek_alpha_register_types);
+--- a/hw/misc/imx6ul_ccm.c
++++ b/hw/misc/imx6ul_ccm.c
+@@ -506,6 +506,14 @@
+     return freq;
+ }
+ 
++static uint32_t imx6ul_ccm_get_can_clk(IMX6ULCCMState *s)
++{
++    static const uint32_t sources[] = { 60000000, CKIH_FREQ, 80000000, 0 };
++    uint32_t reg = s->ccm[CCM_CSCMR2];
++
++    return sources[extract32(reg, 8, 2)] / (extract32(reg, 2, 6) + 1);
++}
++
+ static uint32_t imx6ul_ccm_get_clock_frequency(IMXCCMState *dev, IMXClk clock)
+ {
+     uint32_t freq = 0;
+@@ -526,6 +534,9 @@
+     case CLK_HIGH:
+         freq = CKIH_FREQ;
+         break;
++    case CLK_CAN:
++        freq = imx6ul_ccm_get_can_clk(s);
++        break;
+     default:
+         qemu_log_mask(LOG_GUEST_ERROR, "[%s]%s: unsupported clock %d\n",
+                       TYPE_IMX6UL_CCM, __func__, clock);
+--- a/hw/net/can/flexcan.c
++++ b/hw/net/can/flexcan.c
+@@ -262,8 +262,8 @@
+     }
+ }
+ 
+-static enum FlexcanRx flexcan_mb_rx(FlexcanState *s,
+-                                    const qemu_can_frame *frame);
++static void flexcan_receive_frame(FlexcanState *s,
++                                  const qemu_can_frame *frame);
+ static void flexcan_mb_unlock(FlexcanState *s);
+ 
+ /* ========== Mailbox Utils ========== */
+@@ -683,7 +683,7 @@
+ 
+     if (!(s->regs.mcr & FLEXCAN_MCR_SRX_DIS)) {
+         /* self-reception */
+-        flexcan_mb_rx(s, &frame);
++        flexcan_receive_frame(s, &frame);
+     }
+     if (!(s->regs.ctrl & FLEXCAN_CTRL_LPB)) {
+         /* send to bus if not in loopback mode */
+@@ -878,7 +878,8 @@
+ static bool flexcan_can_receive(CanBusClientState *client)
+ {
+     FlexcanState *s = container_of(client, FlexcanState, bus_client);
+-    return !(s->regs.mcr & FLEXCAN_MCR_NOT_RDY);
++    return !(s->regs.mcr & FLEXCAN_MCR_NOT_RDY) &&
++           !(s->regs.ctrl & FLEXCAN_CTRL_LPB);
+ }
+ 
+ /* --------- RX FIFO ---------- */
+@@ -1109,6 +1110,28 @@
+     }
+ 
+     return FLEXCAN_RX_SEARCH_RETRY;
++}
++
++static void flexcan_receive_frame(FlexcanState *s,
++                                  const qemu_can_frame *frame)
++{
++    enum FlexcanRx r;
++
++    /* todo: this order logic is not complete and needs further work */
++    if (s->regs.mcr & FLEXCAN_MCR_FEN &&
++        s->regs.ctrl2 & FLEXCAN_CTRL2_MRP) {
++        r = flexcan_mb_rx(s, frame);
++        if (r == FLEXCAN_RX_SEARCH_RETRY) {
++            flexcan_fifo_rx(s, frame);
++        }
++    } else if (s->regs.mcr & FLEXCAN_MCR_FEN) {
++        r = flexcan_fifo_rx(s, frame);
++        if (r == FLEXCAN_RX_SEARCH_RETRY) {
++            flexcan_mb_rx(s, frame);
++        }
++    } else {
++        flexcan_mb_rx(s, frame);
++    }
+ }
+ 
+ static ssize_t flexcan_receive(CanBusClientState *client,
+@@ -1126,7 +1149,6 @@
+     s->smb_target_mbidx = FLEXCAN_SMB_EMPTY;
+ 
+     for (size_t i = 0; i < frames_cnt; i++) {
+-        int r;
+         const qemu_can_frame *frame = &frames[i];
+         if (frame->can_id & QEMU_CAN_ERR_FLAG) {
+             /* todo: error frame handling */
+@@ -1137,21 +1159,7 @@
+             continue;
+         }
+ 
+-        /* todo: this order logic is not complete and needs further work */
+-        if (s->regs.mcr & FLEXCAN_MCR_FEN &&
+-            s->regs.ctrl2 & FLEXCAN_CTRL2_MRP) {
+-            r = flexcan_mb_rx(s, frame);
+-            if (r == FLEXCAN_RX_SEARCH_RETRY) {
+-                flexcan_fifo_rx(s, frame);
+-            }
+-        } else if (s->regs.mcr & FLEXCAN_MCR_FEN) {
+-            r = flexcan_fifo_rx(s, frame);
+-            if (r == FLEXCAN_RX_SEARCH_RETRY) {
+-                flexcan_mb_rx(s, frame);
+-            }
+-        } else {
+-            flexcan_mb_rx(s, frame);
+-        }
++        flexcan_receive_frame(s, frame);
+     }
+ 
+     flexcan_irq_update(s);
+--- a/include/hw/arm/fsl-imx6ul.h
++++ b/include/hw/arm/fsl-imx6ul.h
+@@ -33,6 +33,7 @@
+ #include "hw/sd/sdhci.h"
+ #include "hw/ssi/imx_spi.h"
+ #include "hw/net/imx_fec.h"
++#include "hw/net/flexcan.h"
+ #include "hw/usb/chipidea.h"
+ #include "hw/usb/imx-usb-phy.h"
+ #include "hw/display/imx6ul_lcdif.h"
+@@ -82,6 +83,8 @@
+     IMXI2CState        i2c[FSL_IMX6UL_NUM_I2CS];
+     IMXSerialState     uart[FSL_IMX6UL_NUM_UARTS];
+     IMXFECState        eth[FSL_IMX6UL_NUM_ETHS];
++    FlexcanState       flexcan[FSL_IMX6UL_NUM_CANS];
++    CanBusState        *canbus[FSL_IMX6UL_NUM_CANS];
+     SDHCIState         usdhc[FSL_IMX6UL_NUM_USDHCS];
+     IMX2WdtState       wdt[FSL_IMX6UL_NUM_WDTS];
+     IMXUSBPHYState     usbphy[FSL_IMX6UL_NUM_USB_PHYS];
+@@ -261,7 +264,6 @@
+ 
+     FSL_IMX6UL_CAN2_ADDR            = 0x02094000,
+     FSL_IMX6UL_CAN1_ADDR            = 0x02090000,
+-    FSL_IMX6UL_CANn_SIZE            = (4 * KiB),
+ 
+     FSL_IMX6UL_PWM4_ADDR            = 0x0208C000,
+     FSL_IMX6UL_PWM3_ADDR            = 0x02088000,

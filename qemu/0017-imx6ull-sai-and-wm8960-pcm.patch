@@ -1,0 +1,958 @@
+--- a/hw/arm/fsl-imx6ul.c
++++ b/hw/arm/fsl-imx6ul.c
+@@ -130,6 +130,13 @@
+     object_initialize_child(obj, "ocotp", &s->ocotp, TYPE_IMX6UL_OCOTP);
+     object_initialize_child(obj, "qspi", &s->qspi, TYPE_IMX6UL_QSPI);
+ 
++    for (i = 0; i < FSL_IMX6UL_NUM_SAIS; i++) {
++        snprintf(name, sizeof(name), "sai%d", i + 1);
++        object_initialize_child(obj, name, &s->sai[i], TYPE_IMX6UL_SAI);
++        s->sai[i].ccm = &s->ccm;
++        s->sai[i].port = i;
++    }
++
+     for (i = 0; i < FSL_IMX6UL_NUM_PWMS; i++) {
+         snprintf(name, sizeof(name), "pwm%d", i + 1);
+         object_initialize_child(obj, name, &s->pwm[i], TYPE_IMX_PWM);
+@@ -245,7 +252,6 @@
+     FslIMX6ULState *s = FSL_IMX6UL(dev);
+     DeviceState *mpcore = DEVICE(&s->a7mpcore);
+     int i;
+-    char name[NAME_SIZE];
+     DeviceState *gic;
+     SysBusDevice *gicsbd;
+     DeviceState *cpu;
+@@ -699,15 +705,19 @@
+      * SAIs (Audio SSI (Synchronous Serial Interface))
+      */
+     for (i = 0; i < FSL_IMX6UL_NUM_SAIS; i++) {
+-        static const hwaddr FSL_IMX6UL_SAIn_ADDR[FSL_IMX6UL_NUM_SAIS] = {
+-            FSL_IMX6UL_SAI1_ADDR,
+-            FSL_IMX6UL_SAI2_ADDR,
+-            FSL_IMX6UL_SAI3_ADDR,
++        static const struct {
++            hwaddr addr;
++            unsigned irq;
++        } ports[FSL_IMX6UL_NUM_SAIS] = {
++            { FSL_IMX6UL_SAI1_ADDR, FSL_IMX6UL_SAI1_IRQ },
++            { FSL_IMX6UL_SAI2_ADDR, FSL_IMX6UL_SAI2_IRQ },
++            { FSL_IMX6UL_SAI3_ADDR, FSL_IMX6UL_SAI3_IRQ },
+         };
++        SysBusDevice *sai = SYS_BUS_DEVICE(&s->sai[i]);
+ 
+-        snprintf(name, NAME_SIZE, "sai%d", i);
+-        create_unimplemented_device(name, FSL_IMX6UL_SAIn_ADDR[i],
+-                                    FSL_IMX6UL_SAIn_SIZE);
++        sysbus_realize(sai, &error_abort);
++        sysbus_mmio_map(sai, 0, ports[i].addr);
++        sysbus_connect_irq(sai, 0, qdev_get_gpio_in(gic, ports[i].irq));
+     }
+ 
+     /*
+--- a/hw/arm/mcimx6ul-evk.c
++++ b/hw/arm/mcimx6ul-evk.c
+@@ -643,7 +643,7 @@
+                                     qdev_get_gpio_in_named(flash, SSI_GPIO_CS, 0));
+         I2CSlave *light = i2c_slave_new("alientek-ap3216c", 0x1e);
+         I2CSlave *touch = i2c_slave_new("alientek-ft5426", 0x38);
+-        I2CSlave *codec = i2c_slave_new("wm8960", 0x1a);
++        I2CSlave *codec = i2c_slave_new(TYPE_WM8960, 0x1a);
+         pads = ALPHA_PADS(object_new(TYPE_ALPHA_PADS));
+         pads->soc = s;
+         object_property_add_child(OBJECT(machine), "alpha-io", OBJECT(pads));
+@@ -659,7 +659,11 @@
+         qdev_connect_gpio_out_named(DEVICE(&s->gpio[4]), "direction", 9, panel_reset);
+         i2c_slave_realize_and_unref(touch, s->i2c[1].bus, &error_fatal);
+         object_property_add_child(OBJECT(machine), "audio-codec", OBJECT(codec));
++        if (machine->audiodev) {
++            qdev_prop_set_string(DEVICE(codec), "audiodev", machine->audiodev);
++        }
+         i2c_slave_realize_and_unref(codec, s->i2c[1].bus, &error_fatal);
++        s->sai[1].codec = WM8960(codec);
+         DeviceState *motion = qdev_new("alientek-icm20608");
+         object_property_add_child(OBJECT(machine), "motion-sensor", OBJECT(motion));
+         ssi_realize_and_unref(motion, s->spi[2].bus, &error_fatal);
+@@ -821,6 +825,7 @@
+     mc->desc = "ALIENTEK i.MX6ULL ALPHA (Cortex-A7)";
+     mc->init = alientek_alpha_init;
+     mc->default_ram_id = "alientek-alpha.ram";
++    machine_add_audiodev_property(mc);
+     object_class_property_add_bool(OBJECT_CLASS(mc), "sd-boot",
+                                    alpha_get_sd_boot, alpha_set_sd_boot);
+     object_class_property_set_description(OBJECT_CLASS(mc), "sd-boot",
+--- /dev/null
++++ b/hw/audio/imx6ul_sai.c
+@@ -0,0 +1,408 @@
++/*
++ * i.MX 6UL/ULL synchronous audio interface, single serial data line.
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "hw/audio/imx6ul_sai.h"
++#include "hw/core/irq.h"
++#include "migration/vmstate.h"
++#include "qemu/bitops.h"
++#include "qemu/module.h"
++#include "trace.h"
++
++#define SAI_CSR         0x00
++#define SAI_CR1         0x04
++#define SAI_CR5         0x14
++#define SAI_DR          0x20
++#define SAI_FR          0x40
++#define SAI_MR          0x60
++#define SAI_RX          0x80
++#define SAI_MCR         0x100
++
++#define CSR_ENABLE      BIT(31)
++#define CSR_FIFO_RESET  BIT(25)
++#define CSR_SOFT_RESET  BIT(24)
++#define CSR_WORD_START  BIT(20)
++#define CSR_SYNC_ERROR  BIT(19)
++#define CSR_FIFO_ERROR  BIT(18)
++#define CSR_FIFO_WARN   BIT(17)
++#define CSR_FIFO_REQ    BIT(16)
++#define CSR_LATCHED     (CSR_WORD_START | CSR_SYNC_ERROR | CSR_FIFO_ERROR)
++#define CSR_WRITABLE    (CSR_ENABLE | BIT(30) | BIT(29) | BIT(28) | \
++                         CSR_SOFT_RESET | (0x1f << 8) | 3)
++#define CR2_BCLK_MASTER BIT(24)
++#define CR3_CHANNEL     BIT(16)
++#define CR4_MSB_FIRST   BIT(4)
++#define POINTER_MASK    (2 * IMX6UL_SAI_FIFO_WORDS - 1)
++
++static unsigned sai_fifo_count(const struct IMX6ULSAIDirection *dir)
++{
++    return (dir->write_pointer - dir->read_pointer) & POINTER_MASK;
++}
++
++static bool sai_enabled(const struct IMX6ULSAIDirection *dir)
++{
++    return (dir->csr & (CSR_ENABLE | CSR_SOFT_RESET)) == CSR_ENABLE &&
++           (dir->config[2] & CR3_CHANNEL);
++}
++
++static uint32_t sai_status(const struct IMX6ULSAIDirection *dir, bool receive)
++{
++    uint32_t status = dir->csr;
++    unsigned count = sai_fifo_count(dir);
++    unsigned watermark = dir->config[0] & 31;
++
++    if ((dir->config[2] & CR3_CHANNEL) && !(dir->csr & CSR_SOFT_RESET)) {
++        if (receive ? count > watermark : count <= watermark) {
++            status |= CSR_FIFO_REQ;
++        }
++        if (receive ? count == IMX6UL_SAI_FIFO_WORDS : !count) {
++            status |= CSR_FIFO_WARN;
++        }
++    }
++    return status;
++}
++
++static void sai_update_signals(IMX6ULSAIState *s)
++{
++    uint32_t tx = sai_status(&s->tx, false);
++    uint32_t rx = sai_status(&s->rx, true);
++
++    qemu_set_irq(s->irq, (tx & (tx << 8) & (0x1f << 16)) ||
++                         (rx & (rx << 8) & (0x1f << 16)));
++    qemu_set_irq(s->dma[0], sai_enabled(&s->tx) &&
++                 (((tx >> 16) & tx & 3) != 0));
++    qemu_set_irq(s->dma[1], sai_enabled(&s->rx) &&
++                 (((rx >> 16) & rx & 3) != 0));
++}
++
++static uint32_t sai_fifo_pop(struct IMX6ULSAIDirection *dir)
++{
++    uint32_t word = dir->fifo[dir->read_pointer & (IMX6UL_SAI_FIFO_WORDS - 1)];
++
++    dir->read_pointer = (dir->read_pointer + 1) & POINTER_MASK;
++    return word;
++}
++
++static void sai_fifo_push(struct IMX6ULSAIDirection *dir, uint32_t word)
++{
++    dir->fifo[dir->write_pointer & (IMX6UL_SAI_FIFO_WORDS - 1)] = word;
++    dir->write_pointer = (dir->write_pointer + 1) & POINTER_MASK;
++}
++
++static unsigned sai_word_width(const struct IMX6ULSAIDirection *dir,
++                               unsigned slot)
++{
++    return extract32(dir->config[4], slot ? 24 : 16, 5) + 1;
++}
++
++static unsigned sai_frame_slots(const struct IMX6ULSAIDirection *dir)
++{
++    return extract32(dir->config[3], 16, 5) + 1;
++}
++
++static unsigned sai_frame_bits(const struct IMX6ULSAIDirection *dir)
++{
++    return sai_word_width(dir, 0) + (sai_frame_slots(dir) - 1) *
++                                  sai_word_width(dir, 1);
++}
++
++static unsigned sai_bit_shift(const struct IMX6ULSAIDirection *dir,
++                              unsigned int bits)
++{
++    unsigned int first = extract32(dir->config[4], 8, 5);
++
++    return (dir->config[3] & CR4_MSB_FIRST) ? MAX(first + 1, bits) - bits :
++                                          MIN(first, 32 - bits);
++}
++
++static int32_t sai_tx_sample(const struct IMX6ULSAIDirection *dir,
++                            unsigned slot, uint32_t word)
++{
++    unsigned int bits = sai_word_width(dir, slot);
++
++    return (word >> sai_bit_shift(dir, bits)) << (32 - bits);
++}
++
++static uint32_t sai_rx_word(const struct IMX6ULSAIDirection *dir,
++                            unsigned slot, int32_t sample)
++{
++    unsigned int bits = sai_word_width(dir, slot);
++
++    return ((uint32_t)sample >> (32 - bits)) << sai_bit_shift(dir, bits);
++}
++
++static unsigned sai_frame_rate(IMX6ULSAIState *s)
++{
++    const struct IMX6ULSAIDirection *clock = &s->tx;
++    unsigned int mclk = imx6ul_ccm_sai_rate(s->ccm, s->port);
++    unsigned int bclk;
++    unsigned int source;
++
++    if (!sai_enabled(&s->tx) ||
++        (!(s->tx.config[1] & CR2_BCLK_MASTER) && sai_enabled(&s->rx) &&
++         (s->rx.config[1] & CR2_BCLK_MASTER))) {
++        clock = &s->rx;
++    }
++    if (clock->config[1] & CR2_BCLK_MASTER) {
++        source = extract32(clock->config[1], 26, 2);
++        bclk = source == 1 ? mclk : source == 0 ?
++            imx_ccm_get_clock_frequency(IMX_CCM(s->ccm), CLK_IPG) : 0;
++        bclk /= 2 * (1 + (clock->config[1] & 0xff));
++    } else {
++        bclk = s->codec ? wm8960_master_bclk(s->codec, mclk) : 0;
++    }
++    return bclk / sai_frame_bits(clock);
++}
++
++static void sai_schedule(IMX6ULSAIState *s)
++{
++    unsigned int rate;
++    uint64_t interval;
++
++    if (!sai_enabled(&s->tx) && !sai_enabled(&s->rx)) {
++        timer_del(s->timer);
++        if (s->codec) {
++            wm8960_stop(s->codec);
++        }
++        return;
++    }
++    if (!timer_pending(s->timer)) {
++        rate = sai_frame_rate(s);
++        interval = rate ? NANOSECONDS_PER_SECOND / rate : SCALE_MS;
++        timer_mod_ns(s->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
++                     MAX(interval, (uint64_t)SCALE_US));
++    }
++}
++
++static void sai_frame(void *opaque)
++{
++    IMX6ULSAIState *s = opaque;
++    unsigned int rate = sai_frame_rate(s);
++    int32_t pcm[2] = {};
++    int32_t input[2] = {};
++
++    if (!rate) {
++        sai_schedule(s);
++        return;
++    }
++    if (sai_enabled(&s->tx)) {
++        s->tx.csr |= CSR_WORD_START;
++        for (unsigned int slot = 0; slot < sai_frame_slots(&s->tx); slot++) {
++            if (s->tx.mask & (UINT32_C(1) << slot)) {
++                continue;
++            }
++            if (!sai_fifo_count(&s->tx)) {
++                s->tx.csr |= CSR_FIFO_ERROR;
++                break;
++            }
++            uint32_t word = sai_fifo_pop(&s->tx);
++
++            trace_imx6ul_sai_transmit(s->port + 1, slot, word);
++            if (slot < ARRAY_SIZE(pcm)) {
++                pcm[slot] = sai_tx_sample(&s->tx, slot, word);
++            }
++        }
++    }
++    if (s->codec) {
++        wm8960_frame(s->codec, rate, pcm[0], pcm[1], input);
++    }
++    if (sai_enabled(&s->rx)) {
++        s->rx.csr |= CSR_WORD_START;
++        for (unsigned int slot = 0; slot < sai_frame_slots(&s->rx); slot++) {
++            if (s->rx.mask & (UINT32_C(1) << slot)) {
++                continue;
++            }
++            if (sai_fifo_count(&s->rx) == IMX6UL_SAI_FIFO_WORDS) {
++                s->rx.csr |= CSR_FIFO_ERROR;
++                break;
++            }
++            sai_fifo_push(&s->rx, sai_rx_word(&s->rx, slot,
++                            slot < ARRAY_SIZE(input) ? input[slot] : 0));
++        }
++    }
++    sai_update_signals(s);
++    sai_schedule(s);
++}
++
++static uint64_t sai_read(void *opaque, hwaddr offset, unsigned int size)
++{
++    IMX6ULSAIState *s = opaque;
++    bool receive = offset >= SAI_RX;
++    struct IMX6ULSAIDirection *dir = receive ? &s->rx : &s->tx;
++
++    if (offset == SAI_MCR) {
++        return s->mclk_control;
++    }
++    if (offset >= SAI_MCR) {
++        return 0;
++    }
++    switch (offset & (SAI_RX - 1)) {
++    case SAI_CSR:
++        return sai_status(dir, receive);
++    case SAI_CR1 ... SAI_CR5:
++        return dir->config[(offset & (SAI_RX - 1)) / 4 - 1];
++    case SAI_DR:
++        if (receive && (dir->config[2] & CR3_CHANNEL) && sai_fifo_count(dir)) {
++            uint32_t word = sai_fifo_pop(dir);
++
++            sai_update_signals(s);
++            return word;
++        }
++        return 0;
++    case SAI_FR:
++        return (dir->write_pointer << 16) | dir->read_pointer;
++    case SAI_MR:
++        return dir->mask;
++    default:
++        return 0;
++    }
++}
++
++static void sai_write(void *opaque, hwaddr offset, uint64_t value,
++                      unsigned int size)
++{
++    IMX6ULSAIState *s = opaque;
++    bool receive = offset >= SAI_RX;
++    struct IMX6ULSAIDirection *dir = receive ? &s->rx : &s->tx;
++    unsigned int reg = offset & (SAI_RX - 1);
++
++    if (offset == SAI_MCR) {
++        s->mclk_control = value;
++        return;
++    }
++    if (offset >= SAI_MCR) {
++        return;
++    }
++    switch (reg) {
++    case SAI_CSR:
++        dir->csr = (dir->csr & CSR_LATCHED & ~value) | (value & CSR_WRITABLE);
++        if (value & CSR_SOFT_RESET) {
++            dir->read_pointer = 0;
++            dir->write_pointer = 0;
++            dir->csr &= ~CSR_LATCHED;
++        } else if (value & CSR_FIFO_RESET) {
++            if (receive) {
++                dir->read_pointer = dir->write_pointer;
++            } else {
++                dir->write_pointer = dir->read_pointer;
++            }
++        }
++        break;
++    case SAI_CR1 ... SAI_CR5:
++        dir->config[reg / 4 - 1] = value;
++        break;
++    case SAI_DR:
++        if (!receive && (dir->config[2] & CR3_CHANNEL) &&
++            sai_fifo_count(dir) < IMX6UL_SAI_FIFO_WORDS) {
++            sai_fifo_push(dir, value);
++        }
++        break;
++    case SAI_MR:
++        dir->mask = value;
++        break;
++    }
++    sai_update_signals(s);
++    sai_schedule(s);
++}
++
++static bool sai_access(void *opaque, hwaddr addr, unsigned size,
++                       bool write, MemTxAttrs attrs)
++{
++    return size == 4 || ((addr == SAI_DR || addr == SAI_RX + SAI_DR) &&
++                         (size == 1 || size == 2));
++}
++
++static const MemoryRegionOps sai_ops = {
++    .read = sai_read,
++    .write = sai_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = { .min_access_size = 1, .max_access_size = 4,
++               .accepts = sai_access },
++    .impl = { .min_access_size = 1, .max_access_size = 4 },
++};
++
++static void sai_reset(DeviceState *dev)
++{
++    IMX6ULSAIState *s = IMX6UL_SAI(dev);
++
++    memset(&s->tx, 0, sizeof(s->tx));
++    memset(&s->rx, 0, sizeof(s->rx));
++    s->mclk_control = 0;
++    sai_schedule(s);
++    sai_update_signals(s);
++}
++
++static void sai_init(Object *obj)
++{
++    IMX6ULSAIState *s = IMX6UL_SAI(obj);
++
++    s->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, sai_frame, s);
++    memory_region_init_io(&s->iomem, obj, &sai_ops, s, TYPE_IMX6UL_SAI, 0x200);
++    sysbus_init_mmio(SYS_BUS_DEVICE(s), &s->iomem);
++    sysbus_init_irq(SYS_BUS_DEVICE(s), &s->irq);
++    qdev_init_gpio_out_named(DEVICE(s), s->dma, "dma", ARRAY_SIZE(s->dma));
++}
++
++static void sai_finalize(Object *obj)
++{
++    IMX6ULSAIState *s = IMX6UL_SAI(obj);
++
++    timer_free(s->timer);
++}
++
++static const VMStateDescription vmstate_sai_direction = {
++    .name = "imx6ul-sai/direction",
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .fields = (const VMStateField[]) {
++        VMSTATE_UINT32(csr, struct IMX6ULSAIDirection),
++        VMSTATE_UINT32_ARRAY(config, struct IMX6ULSAIDirection, 5),
++        VMSTATE_UINT32(mask, struct IMX6ULSAIDirection),
++        VMSTATE_UINT32_ARRAY(fifo, struct IMX6ULSAIDirection, IMX6UL_SAI_FIFO_WORDS),
++        VMSTATE_UINT8(read_pointer, struct IMX6ULSAIDirection),
++        VMSTATE_UINT8(write_pointer, struct IMX6ULSAIDirection),
++        VMSTATE_END_OF_LIST()
++    },
++};
++
++static const VMStateDescription vmstate_sai = {
++    .name = TYPE_IMX6UL_SAI,
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .fields = (const VMStateField[]) {
++        VMSTATE_STRUCT(tx, IMX6ULSAIState, 1, vmstate_sai_direction,
++                       struct IMX6ULSAIDirection),
++        VMSTATE_STRUCT(rx, IMX6ULSAIState, 1, vmstate_sai_direction,
++                       struct IMX6ULSAIDirection),
++        VMSTATE_UINT32(mclk_control, IMX6ULSAIState),
++        VMSTATE_TIMER_PTR(timer, IMX6ULSAIState),
++        VMSTATE_END_OF_LIST()
++    },
++};
++
++static void sai_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++
++    dc->desc = "i.MX6UL synchronous audio interface";
++    dc->vmsd = &vmstate_sai;
++    device_class_set_legacy_reset(dc, sai_reset);
++}
++
++static const TypeInfo sai_type = {
++    .name = TYPE_IMX6UL_SAI,
++    .parent = TYPE_SYS_BUS_DEVICE,
++    .instance_size = sizeof(IMX6ULSAIState),
++    .instance_init = sai_init,
++    .instance_finalize = sai_finalize,
++    .class_init = sai_class_init,
++};
++
++static void sai_register_types(void)
++{
++    type_register_static(&sai_type);
++}
++
++type_init(sai_register_types)
+--- a/hw/audio/meson.build
++++ b/hw/audio/meson.build
+@@ -13,3 +13,5 @@
+ system_ss.add(when: 'CONFIG_VT82C686', if_true: files('via-ac97.c'))
+ system_ss.add(when: ['CONFIG_VIRTIO_SND', 'CONFIG_VIRTIO'], if_true: files('virtio-snd.c'))
+ system_ss.add(when: ['CONFIG_VIRTIO_SND', 'CONFIG_VIRTIO', 'CONFIG_VIRTIO_PCI'], if_true: files('virtio-snd-pci.c'))
++
++system_ss.add(when: 'CONFIG_FSL_IMX6UL', if_true: files('imx6ul_sai.c'))
+--- a/hw/audio/trace-events
++++ b/hw/audio/trace-events
+@@ -61,3 +61,6 @@
+ virtio_snd_pcm_stream_flush(uint32_t stream) "flushing stream %"PRIu32
+ virtio_snd_handle_tx_xfer(void) "tx queue callback called"
+ virtio_snd_handle_rx_xfer(void) "rx queue callback called"
++
++# imx6ul_sai.c
++imx6ul_sai_transmit(unsigned int port, unsigned int slot, uint32_t word) "SAI%u slot=%u data=0x%08x"
+--- a/hw/i2c/wm8960.c
++++ b/hw/i2c/wm8960.c
+@@ -5,22 +5,51 @@
+  */
+ 
+ #include "qemu/osdep.h"
++#include <math.h>
+ #include "hw/i2c/i2c.h"
++#include "hw/audio/wm8960.h"
++#include "qapi/visitor.h"
++#include "qemu/audio.h"
++#include "qemu/bitops.h"
+ #include "migration/vmstate.h"
+ #include "qemu/module.h"
++#include "qemu/notify.h"
++#include "system/runstate.h"
+ #include "trace.h"
+ 
+-#define TYPE_WM8960 "wm8960"
+-OBJECT_DECLARE_SIMPLE_TYPE(WM8960State, WM8960)
+-
+ #define WM8960_RESET 0x0f
+ #define WM8960_REGISTERS 0x38
++#define WM8960_OUT_FRAMES 1024
++#define WM8960_CLOCK1 0x04
++#define WM8960_DACCTL 0x05
++#define WM8960_IFACE 0x07
++#define WM8960_CLOCK2 0x08
++#define WM8960_IFACE2 0x09
++#define WM8960_LDAC 0x0a
++#define WM8960_RDAC 0x0b
++#define WM8960_POWER1 0x19
++#define WM8960_POWER2 0x1a
++#define WM8960_LOUTMIX 0x22
++#define WM8960_ROUTMIX 0x25
++#define WM8960_POWER3 0x2f
++#define WM8960_CLASSD1 0x31
++#define WM8960_PLL_N 0x34
++#define WM8960_PLL_K 0x35
+ 
+ struct WM8960State {
+     I2CSlave parent_obj;
+     uint16_t registers[WM8960_REGISTERS];
+     uint8_t bytes_received;
+     uint8_t address_and_data;
++    uint8_t dac_volume[2];
++    int32_t analog_input[2];
++    AudioBackend *audio;
++    Notifier shutdown;
++    SWVoiceOut *voice;
++    unsigned int sample_rate;
++    unsigned int out_read;
++    unsigned int out_count;
++    int32_t samples[WM8960_OUT_FRAMES][2];
+ };
+ 
+ /* WM8960 data sheet, register map, power-on values. */
+@@ -35,6 +64,157 @@
+     [0x36] = 0x026, [0x37] = 0x0e9,
+ };
+ 
++static void wm8960_output(void *opaque, int available)
++{
++    WM8960State *s = opaque;
++    unsigned int frame_bytes = sizeof(s->samples[0]);
++
++    while (s->out_count && available >= frame_bytes) {
++        unsigned int count = MIN(s->out_count, WM8960_OUT_FRAMES - s->out_read);
++        unsigned int bytes = MIN(count, available / frame_bytes) * frame_bytes;
++        size_t written = audio_be_write(s->audio, s->voice,
++                                       &s->samples[s->out_read], bytes);
++
++        if (!written) {
++            break;
++        }
++        s->out_read = (s->out_read + written / frame_bytes) % WM8960_OUT_FRAMES;
++        s->out_count -= written / frame_bytes;
++        available -= written;
++    }
++}
++
++void wm8960_stop(WM8960State *s)
++{
++    if (s->voice) {
++        audio_be_set_active_out(s->audio, s->voice, false);
++    }
++    s->out_count = 0;
++    s->out_read = 0;
++}
++
++static void wm8960_host_frame(WM8960State *s, unsigned int rate,
++                              int32_t left, int32_t right)
++{
++    if (!s->audio || rate < 4000 || rate > 192000) {
++        return;
++    }
++    if (!s->voice || s->sample_rate != rate) {
++        struct audsettings settings = {
++            .freq = rate,
++            .nchannels = 2,
++            .fmt = AUDIO_FORMAT_S32,
++            .big_endian = HOST_BIG_ENDIAN,
++        };
++
++        wm8960_stop(s);
++        s->voice = audio_be_open_out(s->audio, s->voice, TYPE_WM8960,
++                                    s, wm8960_output, &settings);
++        s->sample_rate = rate;
++        if (!s->voice) {
++            return;
++        }
++    }
++    if (!audio_be_is_active_out(s->audio, s->voice)) {
++        audio_be_set_active_out(s->audio, s->voice, true);
++    }
++    if (s->out_count < WM8960_OUT_FRAMES) {
++        unsigned int next = (s->out_read + s->out_count) % WM8960_OUT_FRAMES;
++
++        s->samples[next][0] = left;
++        s->samples[next][1] = right;
++        s->out_count++;
++    }
++}
++
++uint32_t wm8960_master_bclk(WM8960State *s, uint32_t mclk)
++{
++    static const uint8_t half_div[] = { 2, 3, 4, 6, 8, 11, 12, 16,
++                                       22, 24, 32, 44, 48, 64, 64, 64 };
++    uint64_t sysclk = mclk;
++
++    if (!(s->registers[WM8960_IFACE] & BIT(6))) {
++        return 0;
++    }
++    if (s->registers[WM8960_CLOCK1] & 1) {
++        uint32_t n = s->registers[WM8960_PLL_N];
++        uint32_t k = ((s->registers[WM8960_PLL_K] & 0xff) << 16) |
++                     ((s->registers[WM8960_PLL_K + 1] & 0xff) << 8) |
++                     (s->registers[WM8960_PLL_K + 2] & 0xff);
++
++        if (!(s->registers[WM8960_POWER2] & 1)) {
++            return 0;
++        }
++        if (n & BIT(4)) {
++            sysclk /= 2;
++        }
++        sysclk = sysclk * (((n & 15) << 24) | k) >> 26;
++    }
++    if (extract32(s->registers[WM8960_CLOCK1], 1, 2) == 2) {
++        sysclk /= 2;
++    }
++    return sysclk * 2 / half_div[s->registers[WM8960_CLOCK2] & 15];
++}
++
++void wm8960_frame(WM8960State *s, unsigned int rate, int32_t left,
++                  int32_t right, int32_t input[2])
++{
++    int32_t output[2] = { left, right };
++    uint16_t power1 = s->registers[WM8960_POWER1];
++    uint16_t power2 = s->registers[WM8960_POWER2];
++    uint16_t power3 = s->registers[WM8960_POWER3];
++    uint16_t class_d = s->registers[WM8960_CLASSD1];
++    bool vref = power1 & BIT(6);
++    bool mute = s->registers[WM8960_DACCTL] & BIT(3);
++    bool any_output = false;
++
++    for (unsigned int ch = 0; ch < 2; ch++) {
++        unsigned int mixer = ch ? WM8960_ROUTMIX : WM8960_LOUTMIX;
++        bool headphone = power2 & BIT(6 - ch);
++        bool speaker = (power2 & BIT(4 - ch)) && (class_d & BIT(6 + ch));
++        bool dac = vref && (power2 & BIT(8 - ch)) &&
++                   (power3 & BIT(3 - ch)) && (s->registers[mixer] & BIT(8)) &&
++                   (headphone || speaker);
++
++        input[ch] = vref && (power1 & BIT(3 - ch)) ? s->analog_input[ch] : 0;
++        if (s->registers[WM8960_IFACE2] & 1) {
++            output[ch] = input[ch]; /* Digital ADC-to-DAC loopback. */
++        }
++        any_output |= dac;
++        if (!dac || mute || !s->dac_volume[ch]) {
++            output[ch] = 0;
++        } else if (s->dac_volume[ch] != 255) {
++            output[ch] *= pow(10.0, (s->dac_volume[ch] - 255) / 40.0);
++        }
++    }
++    if (any_output) {
++        wm8960_host_frame(s, rate, output[0], output[1]);
++    } else if (s->out_count || (s->voice &&
++                               audio_be_is_active_out(s->audio, s->voice))) {
++        wm8960_stop(s);
++    }
++}
++
++static void wm8960_get_analog_input(Object *obj, Visitor *v, const char *name,
++                                    void *opaque, Error **errp)
++{
++    WM8960State *s = WM8960(obj);
++    int32_t value = s->analog_input[GPOINTER_TO_UINT(opaque)];
++
++    visit_type_int32(v, name, &value, errp);
++}
++
++static void wm8960_set_analog_input(Object *obj, Visitor *v, const char *name,
++                                    void *opaque, Error **errp)
++{
++    WM8960State *s = WM8960(obj);
++    int32_t value;
++
++    if (visit_type_int32(v, name, &value, errp)) {
++        s->analog_input[GPOINTER_TO_UINT(opaque)] = value;
++    }
++}
++
+ static bool wm8960_writable(unsigned int reg)
+ {
+     switch (reg) {
+@@ -51,7 +231,10 @@
+ 
+ static void wm8960_reset_registers(WM8960State *s)
+ {
++    wm8960_stop(s);
+     memcpy(s->registers, register_defaults, sizeof(s->registers));
++    s->dac_volume[0] = s->registers[WM8960_LDAC];
++    s->dac_volume[1] = s->registers[WM8960_RDAC];
+     trace_wm8960_reset();
+ }
+ 
+@@ -99,6 +282,10 @@
+             wm8960_reset_registers(s);
+         } else if (wm8960_writable(reg)) {
+             s->registers[reg] = value;
++            if ((reg == WM8960_LDAC || reg == WM8960_RDAC) && (value & BIT(8))) {
++                s->dac_volume[0] = s->registers[WM8960_LDAC];
++                s->dac_volume[1] = s->registers[WM8960_RDAC];
++            }
+         }
+         trace_wm8960_write(reg, value);
+         return 0;
+@@ -117,10 +304,43 @@
+         VMSTATE_UINT16_ARRAY(registers, WM8960State, WM8960_REGISTERS),
+         VMSTATE_UINT8(bytes_received, WM8960State),
+         VMSTATE_UINT8(address_and_data, WM8960State),
++        VMSTATE_UINT8_ARRAY(dac_volume, WM8960State, 2),
++        VMSTATE_INT32_ARRAY(analog_input, WM8960State, 2),
+         VMSTATE_END_OF_LIST()
+     },
+ };
+ 
++static void wm8960_shutdown(Notifier *notifier, void *opaque)
++{
++    WM8960State *s = container_of(notifier, WM8960State, shutdown);
++
++    if (s->voice) {
++        wm8960_stop(s);
++        audio_be_close_out(s->audio, s->voice);
++        s->voice = NULL;
++    }
++}
++
++static void wm8960_realize(DeviceState *dev, Error **errp)
++{
++    WM8960State *s = WM8960(dev);
++
++    s->shutdown.notify = wm8960_shutdown;
++    qemu_register_shutdown_notifier(&s->shutdown);
++}
++
++static void wm8960_unrealize(DeviceState *dev)
++{
++    WM8960State *s = WM8960(dev);
++
++    wm8960_shutdown(&s->shutdown, NULL);
++    notifier_remove(&s->shutdown);
++}
++
++static const Property wm8960_properties[] = {
++    DEFINE_PROP_AUDIODEV("audiodev", WM8960State, audio),
++};
++
+ static void wm8960_class_init(ObjectClass *klass, const void *data)
+ {
+     DeviceClass *dc = DEVICE_CLASS(klass);
+@@ -128,6 +348,15 @@
+ 
+     dc->desc = "WM8960 stereo audio codec";
+     dc->vmsd = &vmstate_wm8960;
++    dc->realize = wm8960_realize;
++    dc->unrealize = wm8960_unrealize;
++    device_class_set_props(dc, wm8960_properties);
++    object_class_property_add(klass, "input-left", "int32", NULL,
++                              wm8960_get_analog_input, wm8960_set_analog_input,
++                              NULL, GUINT_TO_POINTER(0));
++    object_class_property_add(klass, "input-right", "int32", NULL,
++                              wm8960_get_analog_input, wm8960_set_analog_input,
++                              NULL, GUINT_TO_POINTER(1));
+     device_class_set_legacy_reset(dc, wm8960_reset);
+     sc->event = wm8960_event;
+     sc->send = wm8960_send;
+--- a/hw/misc/imx6ul_ccm.c
++++ b/hw/misc/imx6ul_ccm.c
+@@ -933,7 +933,62 @@
+         .unaligned = false,
+     },
+ };
++
++static uint32_t imx6ul_av_pll_rate(uint64_t ctrl, uint32_t num, uint32_t denom)
++{
++    static const unsigned int post_div[] = { 4, 2, 1, 1 };
++    const uint32_t osc = 24000000;
++    int64_t rate;
+ 
++    if (!(ctrl & BIT(13))) {
++        return 0;
++    }
++    if (ctrl & BIT(16)) {
++        return osc;
++    }
++    if ((ctrl & BIT(12)) || !denom) {
++        return 0;
++    }
++    rate = (ctrl & 0x7f) * osc + (int64_t)sextract32(num, 0, 30) * osc / denom;
++    return MAX(rate, 0) / post_div[extract32(ctrl, 19, 2)];
++}
++
++uint32_t imx6ul_ccm_sai_rate(IMX6ULCCMState *s, unsigned port)
++{
++    static const unsigned int gates[] = { 28, 30, 22 };
++    static const unsigned int dr[] = { CCM_CS1CDR, CCM_CS2CDR, CCM_CS1CDR };
++    static const unsigned int shifts[] = { 0, 0, 16 };
++    static const unsigned int video_div[] = { 1, 2, 1, 4 };
++    uint32_t rate;
++    uint32_t pfd = extract32(s->analog[CCM_ANALOG_PFD_480], 16, 6);
++    uint32_t divider;
++
++    if (!extract32(s->ccm[CCM_CCGR5], gates[port], 2)) {
++        return 0;
++    }
++    switch (extract32(s->ccm[CCM_CSCMR1], 10 + 2 * port, 2)) {
++    case 0:
++        rate = pfd ? 480000000ULL * 18 / pfd : 0;
++        break;
++    case 1:
++        rate = imx6ul_av_pll_rate(s->analog[CCM_ANALOG_PLL_VIDEO],
++                                  s->analog[CCM_ANALOG_PLL_VIDEO_NUM],
++                                  s->analog[CCM_ANALOG_PLL_VIDEO_DENOM]);
++        rate /= video_div[extract32(s->analog[PMU_MISC2], 30, 2)];
++        break;
++    case 2:
++        rate = imx6ul_av_pll_rate(s->analog[CCM_ANALOG_PLL_AUDIO],
++                                  s->analog[CCM_ANALOG_PLL_AUDIO_NUM],
++                                  s->analog[CCM_ANALOG_PLL_AUDIO_DENOM]);
++        rate /= 1 + extract32(s->analog[PMU_MISC2], 15, 1);
++        break;
++    default:
++        return 0;
++    }
++    divider = s->ccm[dr[port]] >> shifts[port];
++    return rate / ((1 + extract32(divider, 6, 3)) * (1 + (divider & 0x3f)));
++}
++
+ static void imx6ul_ccm_init(Object *obj)
+ {
+     DeviceState *dev = DEVICE(obj);
+--- a/include/hw/arm/fsl-imx6ul.h
++++ b/include/hw/arm/fsl-imx6ul.h
+@@ -29,6 +29,7 @@
+ #include "hw/gpio/imx_gpio.h"
+ #include "hw/char/imx_serial.h"
+ #include "hw/adc/imx6ul_adc.h"
++#include "hw/audio/imx6ul_sai.h"
+ #include "hw/timer/imx_gpt.h"
+ #include "hw/timer/imx_epit.h"
+ #include "hw/timer/imx_pwm.h"
+@@ -85,6 +86,7 @@
+     IMXGPCv2State      gpcv2;
+     IMXRNGCState       rngb;
+     IMX6ULOCOTPState   ocotp;
++    IMX6ULSAIState     sai[FSL_IMX6UL_NUM_SAIS];
+     IMXSPIState        spi[FSL_IMX6UL_NUM_ECSPIS];
+     IMX6ULQSPIState     qspi;
+     IMXI2CState        i2c[FSL_IMX6UL_NUM_I2CS];
+--- /dev/null
++++ b/include/hw/audio/imx6ul_sai.h
+@@ -0,0 +1,38 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++#ifndef HW_IMX6UL_SAI_H
++#define HW_IMX6UL_SAI_H
++
++#include "hw/core/sysbus.h"
++#include "hw/misc/imx6ul_ccm.h"
++#include "hw/audio/wm8960.h"
++#include "qemu/timer.h"
++
++#define TYPE_IMX6UL_SAI "imx6ul-sai"
++OBJECT_DECLARE_SIMPLE_TYPE(IMX6ULSAIState, IMX6UL_SAI)
++
++#define IMX6UL_SAI_FIFO_WORDS 32
++
++struct IMX6ULSAIDirection {
++    uint32_t csr;
++    uint32_t config[5];
++    uint32_t mask;
++    uint32_t fifo[IMX6UL_SAI_FIFO_WORDS];
++    uint8_t read_pointer;
++    uint8_t write_pointer;
++};
++
++struct IMX6ULSAIState {
++    SysBusDevice parent_obj;
++    MemoryRegion iomem;
++    IMX6ULCCMState *ccm;
++    WM8960State *codec;
++    unsigned port;
++    QEMUTimer *timer;
++    qemu_irq irq;
++    qemu_irq dma[2];
++    struct IMX6ULSAIDirection tx;
++    struct IMX6ULSAIDirection rx;
++    uint32_t mclk_control;
++};
++
++#endif
+--- /dev/null
++++ b/include/hw/audio/wm8960.h
+@@ -0,0 +1,15 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++#ifndef HW_WM8960_H
++#define HW_WM8960_H
++
++#include "qom/object.h"
++
++#define TYPE_WM8960 "wm8960"
++OBJECT_DECLARE_SIMPLE_TYPE(WM8960State, WM8960)
++
++uint32_t wm8960_master_bclk(WM8960State *s, uint32_t mclk);
++void wm8960_frame(WM8960State *s, unsigned rate, int32_t left, int32_t right,
++                  int32_t input[2]);
++void wm8960_stop(WM8960State *s);
++
++#endif
+--- a/include/hw/misc/imx6ul_ccm.h
++++ b/include/hw/misc/imx6ul_ccm.h
+@@ -227,4 +227,6 @@
+ 
+ };
+ 
++uint32_t imx6ul_ccm_sai_rate(IMX6ULCCMState *s, unsigned port);
++
+ #endif /* IMX6UL_CCM_H */

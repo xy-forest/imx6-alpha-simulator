@@ -1,0 +1,43 @@
+--- a/hw/arm/mcimx6ul-evk.c
++++ b/hw/arm/mcimx6ul-evk.c
+@@ -482,6 +482,29 @@
+     return true;
+ }
+ 
++static void alpha_linux_setup(ARMCPU *cpu, const struct arm_boot_info *info)
++{
++    /*
++     * The silicon resets LCDIF1_CLK_SEL to the reserved value 5. U-Boot
++     * selects the LCDIF1 pre-mux before handing off to Linux. Do the same
++     * for direct kernel boot so legacy Linux can register the clock mux.
++     */
++    uint32_t code[] = {
++        0xe59f000c, /* ldr r0, [pc, #12] */
++        0xe5901000, /* ldr r1, [r0] */
++        0xe3c11c0e, /* bic r1, r1, #0xe00 */
++        0xe5801000, /* str r1, [r0] */
++        0xe12fff1e, /* bx lr */
++        FSL_IMX6UL_CCM_ADDR + 0x38, /* CCM_CSCDR2 */
++    };
++
++    for (size_t i = 0; i < ARRAY_SIZE(code); i++) {
++        code[i] = cpu_to_le32(code[i]);
++    }
++    rom_add_blob_fixed("alpha.linux.setup", code, sizeof(code),
++                       info->board_setup_addr);
++}
++
+ static void imx6ul_board_init(MachineState *machine, AlphaMachineState *alpha)
+ {
+     static struct arm_boot_info boot_info;
+@@ -501,6 +524,10 @@
+         .ram_size = machine->ram_size,
+         .psci_conduit = QEMU_PSCI_CONDUIT_SMC,
+     };
++    if (alpha) {
++        boot_info.board_setup_addr = FSL_IMX6UL_OCRAM_MEM_ADDR;
++        boot_info.write_board_setup = alpha_linux_setup;
++    }
+ 
+     s = FSL_IMX6UL(object_new(TYPE_FSL_IMX6UL));
+     object_property_add_child(OBJECT(machine), "soc", OBJECT(s));

@@ -1,0 +1,279 @@
+--- a/hw/arm/mcimx6ul-evk.c
++++ b/hw/arm/mcimx6ul-evk.c
+@@ -16,6 +16,7 @@
+ #include "hw/arm/boot.h"
+ #include "hw/core/boards.h"
+ #include "hw/core/irq.h"
++#include "hw/i2c/i2c.h"
+ #include "hw/core/qdev-properties.h"
+ #include "qemu/error-report.h"
+ #include "qemu/log.h"
+@@ -236,7 +237,7 @@
+ 
+     s = FSL_IMX6UL(object_new(TYPE_FSL_IMX6UL));
+     object_property_add_child(OBJECT(machine), "soc", OBJECT(s));
+-    object_property_set_uint(OBJECT(s), "fec1-phy-num", 2, &error_fatal);
++    object_property_set_uint(OBJECT(s), "fec1-phy-num", alpha ? 0 : 2, &error_fatal);
+     object_property_set_uint(OBJECT(s), "fec2-phy-num", 1, &error_fatal);
+     object_property_set_bool(OBJECT(s), "fec1-phy-connected", false,
+                              &error_fatal);
+@@ -245,11 +246,15 @@
+     sysbus_realize_and_unref(SYS_BUS_DEVICE(s), &error_fatal);
+ 
+     if (alpha) {
++        I2CSlave *light = i2c_slave_new("alientek-ap3216c", 0x1e);
+         AlphaPads *pads = ALPHA_PADS(object_new(TYPE_ALPHA_PADS));
+         pads->soc = s;
+         object_property_add_child(OBJECT(machine), "alpha-io", OBJECT(pads));
+         qdev_realize(DEVICE(pads), NULL, &error_fatal);
+         object_unref(OBJECT(pads));
++        object_property_add_child(OBJECT(machine), "light-sensor", OBJECT(light));
++        qdev_connect_gpio_out(DEVICE(light), 0, qdev_get_gpio_in(DEVICE(&s->gpio[0]), 1));
++        i2c_slave_realize_and_unref(light, s->i2c[0].bus, &error_fatal);
+     }
+ 
+     memory_region_add_subregion(get_system_memory(), FSL_IMX6UL_MMDC_ADDR,
+--- a/hw/i2c/meson.build
++++ b/hw/i2c/meson.build
+@@ -7,6 +7,7 @@
+ i2c_ss.add(when: 'CONFIG_BITBANG_I2C', if_true: files('bitbang_i2c.c'))
+ i2c_ss.add(when: 'CONFIG_EXYNOS4', if_true: files('exynos4210_i2c.c'))
+ i2c_ss.add(when: 'CONFIG_IMX_I2C', if_true: files('imx_i2c.c'))
++i2c_ss.add(when: 'CONFIG_FSL_IMX6UL', if_true: files('alientek-ap3216c.c'))
+ i2c_ss.add(when: 'CONFIG_MPC_I2C', if_true: files('mpc_i2c.c'))
+ i2c_ss.add(when: 'CONFIG_ALLWINNER_I2C', if_true: files('allwinner-i2c.c'))
+ i2c_ss.add(when: 'CONFIG_NRF51_SOC', if_true: files('microbit_i2c.c'))
+--- /dev/null
++++ b/hw/i2c/alientek-ap3216c.c
+@@ -0,0 +1,231 @@
++/*
++ * Lite-On AP3216C digital light and proximity sensor.
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "hw/core/irq.h"
++#include "hw/i2c/i2c.h"
++#include "qemu/module.h"
++#include "qemu/timer.h"
++
++#define TYPE_ALPHA_LIGHT "alientek-ap3216c"
++OBJECT_DECLARE_SIMPLE_TYPE(AlphaLight, ALPHA_LIGHT)
++
++enum {
++    SYSTEM = 0x00,
++    INT_STATUS = 0x01,
++    INT_CLEAR = 0x02,
++    IR_DATA = 0x0a,
++    ALS_DATA = 0x0c,
++    PS_DATA = 0x0e,
++    ALS_CONFIG = 0x10,
++    ALS_LOW = 0x1a,
++    ALS_HIGH = 0x1c,
++    PS_CONFIG = 0x20,
++    PS_WAIT = 0x25,
++    PS_LOW = 0x2a,
++    PS_HIGH = 0x2c,
++    REG_END = 0x2e,
++};
++
++struct AlphaLight {
++    I2CSlave parent_obj;
++    QEMUTimer *conversion;
++    qemu_irq irq;
++    uint8_t regs[REG_END];
++    uint8_t latched_high[3];
++    uint8_t pointer;
++    bool address_pending;
++    bool nearby;
++    uint16_t light_input;
++    uint16_t ir_input;
++    uint16_t proximity_input;
++};
++
++static void light_irq(AlphaLight *s)
++{
++    qemu_set_irq(s->irq, !(s->regs[INT_STATUS] & 3));
++}
++
++static void light_reset(DeviceState *dev)
++{
++    AlphaLight *s = ALPHA_LIGHT(dev);
++    timer_del(s->conversion);
++    memset(s->regs, 0, sizeof(s->regs));
++    memset(s->latched_high, 0, sizeof(s->latched_high));
++    s->regs[PS_CONFIG] = 5;
++    s->nearby = false;
++    s->pointer = 0;
++    s->address_pending = true;
++    light_irq(s);
++}
++
++static void light_schedule(AlphaLight *s)
++{
++    unsigned mode = s->regs[SYSTEM];
++    unsigned delay = (mode & 1 ? 100 : 0) + (mode & 2 ? 13 : 0);
++    if (delay) {
++        timer_mod(s->conversion, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + delay);
++    }
++}
++
++static void light_sample(void *opaque)
++{
++    AlphaLight *s = opaque;
++    unsigned mode = s->regs[SYSTEM];
++    if (mode & 1) {
++        uint16_t low = s->regs[ALS_LOW] | (s->regs[ALS_LOW + 1] << 8);
++        uint16_t high = s->regs[ALS_HIGH] | (s->regs[ALS_HIGH + 1] << 8);
++        s->regs[ALS_DATA] = s->light_input;
++        s->regs[ALS_DATA + 1] = s->light_input >> 8;
++        if (s->light_input < low || s->light_input > high) {
++            s->regs[INT_STATUS] |= 1;
++        }
++    }
++    if (mode & 2) {
++        uint16_t sample = MIN(s->proximity_input, 1023);
++        uint16_t ir = MIN(s->ir_input, 1023);
++        uint16_t low = (s->regs[PS_LOW] & 0xf) | ((s->regs[PS_LOW + 1] & 0x3f) << 4);
++        uint16_t high = (s->regs[PS_HIGH] & 0xf) | ((s->regs[PS_HIGH + 1] & 0x3f) << 4);
++        uint8_t flags = 0;
++        if (s->ir_input > 1023 || sample < low) {
++            s->nearby = false;
++        } else if (sample > high) {
++            s->nearby = true;
++        }
++        if (s->nearby) {
++            flags |= BIT(7);
++        }
++        if (s->ir_input > 1023) {
++            flags |= BIT(6);
++        }
++        s->regs[IR_DATA] = (ir & 3) | (flags & BIT(6) ? BIT(7) : 0);
++        s->regs[IR_DATA + 1] = ir >> 2;
++        s->regs[PS_DATA] = (sample & 0xf) | flags;
++        s->regs[PS_DATA + 1] = (sample >> 4) | flags;
++        if (sample < low || sample > high) {
++            s->regs[INT_STATUS] |= 2;
++        }
++    }
++    light_irq(s);
++    if (mode & 4) {
++        s->regs[SYSTEM] = 0;
++    } else {
++        light_schedule(s);
++    }
++}
++
++static int light_event(I2CSlave *busdev, enum i2c_event event)
++{
++    if (event == I2C_START_SEND) {
++        ALPHA_LIGHT(busdev)->address_pending = true;
++    }
++    return 0;
++}
++
++static int light_send(I2CSlave *busdev, uint8_t data)
++{
++    AlphaLight *s = ALPHA_LIGHT(busdev);
++    unsigned address;
++    if (s->address_pending) {
++        s->pointer = data;
++        s->address_pending = false;
++        return 0;
++    }
++    address = s->pointer++;
++    if (address == SYSTEM) {
++        timer_del(s->conversion);
++        if ((data & 7) == 4) {
++            light_reset(DEVICE(busdev));
++            s->address_pending = false;
++            s->pointer = SYSTEM + 1;
++        } else {
++            s->regs[SYSTEM] = data & 7;
++            if (!(data & 3)) {
++                memset(&s->regs[IR_DATA], 0, 6);
++                memset(s->latched_high, 0, sizeof(s->latched_high));
++            }
++            light_schedule(s);
++        }
++    } else if (address == INT_STATUS && (s->regs[INT_CLEAR] & 1)) {
++        s->regs[INT_STATUS] &= ~(data & 3);
++        light_irq(s);
++    } else if (address == INT_CLEAR) {
++        s->regs[address] = data & 1;
++    } else if (address == ALS_CONFIG || (address >= ALS_LOW && address < ALS_HIGH + 2)
++               || (address >= PS_CONFIG && address <= PS_WAIT)
++               || (address >= PS_LOW && address < REG_END)) {
++        s->regs[address] = data;
++    }
++    return 0;
++}
++
++static uint8_t light_receive(I2CSlave *busdev)
++{
++    AlphaLight *s = ALPHA_LIGHT(busdev);
++    unsigned address = s->pointer++;
++    if (address >= REG_END) {
++        return 0;
++    }
++    if (address >= IR_DATA && address <= PS_DATA + 1) {
++        unsigned sensor = (address - IR_DATA) / 2;
++        if (!(address & 1)) {
++            s->latched_high[sensor] = s->regs[address + 1];
++        } else {
++            if (!(s->regs[INT_CLEAR] & 1)) {
++                if (address == ALS_DATA + 1) {
++                    s->regs[INT_STATUS] &= ~1;
++                } else if (address == PS_DATA + 1) {
++                    s->regs[INT_STATUS] &= ~2;
++                }
++                light_irq(s);
++            }
++            return s->latched_high[sensor];
++        }
++    }
++    return s->regs[address];
++}
++
++static void light_init(Object *obj)
++{
++    AlphaLight *s = ALPHA_LIGHT(obj);
++    s->conversion = timer_new_ms(QEMU_CLOCK_VIRTUAL, light_sample, s);
++    qdev_init_gpio_out(DEVICE(obj), &s->irq, 1);
++    object_property_add_uint16_ptr(obj, "ambient-raw", &s->light_input,
++                                   OBJ_PROP_FLAG_READWRITE);
++    object_property_add_uint16_ptr(obj, "infrared-raw", &s->ir_input,
++                                   OBJ_PROP_FLAG_READWRITE);
++    object_property_add_uint16_ptr(obj, "proximity-raw", &s->proximity_input,
++                                   OBJ_PROP_FLAG_READWRITE);
++}
++
++static void light_finalize(Object *obj)
++{
++    timer_free(ALPHA_LIGHT(obj)->conversion);
++}
++
++static void light_class_init(ObjectClass *klass, const void *data)
++{
++    I2CSlaveClass *sc = I2C_SLAVE_CLASS(klass);
++    sc->event = light_event;
++    sc->send = light_send;
++    sc->recv = light_receive;
++    device_class_set_legacy_reset(DEVICE_CLASS(klass), light_reset);
++}
++
++static const TypeInfo light_type = {
++    .name = TYPE_ALPHA_LIGHT,
++    .parent = TYPE_I2C_SLAVE,
++    .instance_size = sizeof(AlphaLight),
++    .instance_init = light_init,
++    .instance_finalize = light_finalize,
++    .class_init = light_class_init,
++};
++
++static void light_register(void)
++{
++    type_register_static(&light_type);
++}
++
++type_init(light_register)
